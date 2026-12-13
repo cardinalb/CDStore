@@ -27,6 +27,15 @@ import com.cdstore.app.MainActivity
 import com.cdstore.app.R
 import kotlinx.coroutines.CancellationException
 
+/**
+ * One-time [CoroutineWorker] that refreshes album metadata, tracklists, cover art, and market
+ * values in the background across the user's collection.
+ *
+ * WorkManager enforces a ~10-minute execution limit per run, so this worker caps each invocation
+ * at [WORKER_TIME_BUDGET_MS] (7.5 minutes), persists the last processed CD ID as a checkpoint in
+ * app preferences, and automatically chains a follow-up unique work request until the full library
+ * has been processed.
+ */
 class BatchEnrichmentWorker(
     appContext: Context,
     workerParams: WorkerParameters
@@ -34,6 +43,7 @@ class BatchEnrichmentWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? CdStoreApplication ?: return Result.failure()
+        // Defer via WorkManager backoff if an interactive/foreground enrichment run is already active.
         if (app.repository.isBatchEnrichmentInProgress()) {
             return Result.retry()
         }
@@ -63,6 +73,8 @@ class BatchEnrichmentWorker(
             if (summary.reachedTimeBudget) {
                 val pausedText = "Paused at checkpoint (${summary.metadataUpdatedCount} metadata, ${summary.valuesUpdatedCount} value(s) updated so far). Continuing automatically..."
                 app.appPreferences.recordEnrichmentStatus(pausedText)
+                // Chain a fresh worker to resume from the persisted checkpoint; APPEND_OR_REPLACE
+                // schedules the continuation right behind this finishing run without cancelling it.
                 enqueue(
                     context = applicationContext,
                     refreshMetadata = refreshMetadata,
@@ -78,9 +90,11 @@ class BatchEnrichmentWorker(
             Result.success(workDataOf(KEY_PROGRESS_MESSAGE to statusText))
         } catch (ce: CancellationException) {
             app.appPreferences.recordEnrichmentStatus("Background refresh cancelled.")
+            // Always rethrow CancellationException so WorkManager marks the run as cancelled.
             throw ce
         } catch (e: Exception) {
             val detail = e.localizedMessage ?: "network error"
+            // Allow up to 2 retries (attempts 0 and 1) for transient network/API hiccups.
             if (runAttemptCount < 2) {
                 app.appPreferences.recordEnrichmentStatus("Background refresh retrying: $detail")
                 Result.retry()
@@ -91,6 +105,10 @@ class BatchEnrichmentWorker(
         }
     }
 
+    /**
+     * Posts a low-priority completion notification that opens [MainActivity] when tapped.
+     * Silently skips notification posting if Android 13+ `POST_NOTIFICATIONS` permission is not granted.
+     */
     private fun postCompletionNotification(context: Context, body: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -120,6 +138,7 @@ class BatchEnrichmentWorker(
         try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {
+            // Permission may be revoked between the check above and notify().
         }
     }
 
@@ -135,6 +154,10 @@ class BatchEnrichmentWorker(
         // Leave headroom under WorkManager's 10-minute execution cap so large collections checkpoint cleanly
         private const val WORKER_TIME_BUDGET_MS = 7L * 60L * 1000L + 30_000L
 
+        /**
+         * Creates (or updates) the low-importance notification channel used for completion alerts.
+         * Safe to call repeatedly; Android treats duplicate channel creation as a no-op.
+         */
         fun ensureChannel(context: Context) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -147,6 +170,13 @@ class BatchEnrichmentWorker(
             nm.createNotificationChannel(channel)
         }
 
+        /**
+         * Schedules a unique background enrichment job constrained to connected network and
+         * non-low battery.
+         *
+         * @param policy defaults to [ExistingWorkPolicy.KEEP] so repeated UI taps do not restart
+         *   an already-running enrichment pass; checkpoint continuations pass `APPEND_OR_REPLACE`.
+         */
         fun enqueue(
             context: Context,
             refreshMetadata: Boolean = true,
@@ -171,6 +201,7 @@ class BatchEnrichmentWorker(
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)
         }
 
+        /** Cancels any queued or running batch enrichment work (checkpoint remains preserved). */
         fun cancel(context: Context) {
             WorkManager.getInstance(context.applicationContext)
                 .cancelUniqueWork(UNIQUE_WORK_NAME)

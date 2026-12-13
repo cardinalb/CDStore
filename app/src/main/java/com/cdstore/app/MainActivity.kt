@@ -26,13 +26,26 @@ import com.cdstore.app.ui.components.AppLaunchVersionOverlay
 import com.cdstore.app.ui.navigation.CdStoreNavGraph
 import com.cdstore.app.ui.theme.CdStoreTheme
 
+/**
+ * Single-Activity entry point (`launchMode="singleTop"`) hosting the Compose UI tree.
+ *
+ * Responsibilities:
+ * - Configures edge-to-edge rendering and dynamically updates status/navigation bar icon contrast
+ *   when the user switches between light, dark, and system themes.
+ * - Bridges cold-start ([onCreate]) and warm-start ([onNewIntent]) intents from launcher shortcuts
+ *   (`res/xml/shortcuts.xml`) and the home-screen widget into one-shot Compose navigation events.
+ * - Suppresses the launch version overlay whenever the user deep-links directly into a task.
+ */
 class MainActivity : ComponentActivity() {
 
+    // One-shot Compose state holders consumed by CdStoreNavGraph once navigation is dispatched.
     private var pendingShortcutAction by mutableStateOf<String?>(null)
     private var pendingOpenCdId by mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Dismiss the Android 12+ system splash immediately so Compose (and our version overlay
+        // or deep-link destination) takes over without a redundant exit animation.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             splashScreen.setOnExitAnimationListener { splashScreenView ->
                 splashScreenView.remove()
@@ -49,6 +62,8 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.LIGHT -> false
                 AppThemeMode.DARK -> true
             }
+            // Re-apply transparent system bars whenever the resolved dark-mode state changes
+            // so status/navigation bar icons maintain readable contrast.
             LaunchedEffect(darkTheme) {
                 val barStyle = if (darkTheme) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
@@ -65,9 +80,12 @@ class MainActivity : ComponentActivity() {
                 dynamicColor = appearance.dynamicColor,
                 currency = appearance.currency
             ) {
+                // Skip the launch version overlay when entering via a shortcut or widget deep-link,
+                // and remember dismissal across configuration changes.
                 var showLaunchOverlay by rememberSaveable {
                     mutableStateOf(pendingShortcutAction == null && pendingOpenCdId == null)
                 }
+                // Hide the overlay immediately if a warm deep-link arrives while it is still visible.
                 LaunchedEffect(pendingShortcutAction, pendingOpenCdId) {
                     if (pendingShortcutAction != null || pendingOpenCdId != null) {
                         showLaunchOverlay = false
@@ -90,13 +108,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Handles warm-start launches when this `singleTop` activity is already at the top of the
+     * task stack (e.g., tapping a home-screen widget or launcher shortcut while the app is open).
+     */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // Update the cached Activity intent so configuration changes see the latest intent.
         setIntent(intent)
         pendingShortcutAction = extractShortcutAction(intent)
         pendingOpenCdId = extractOpenCdId(intent)
     }
 
+    /** Allow-lists recognized launcher shortcut actions and ignores unrelated intents. */
     private fun extractShortcutAction(intent: Intent?): String? {
         return when (intent?.action) {
             ACTION_SCAN, ACTION_SEARCH, ACTION_RANDOM -> intent.action
@@ -104,11 +128,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Extracts a validated positive CD primary key from a widget [ACTION_OPEN_CD] intent. */
     private fun extractOpenCdId(intent: Intent?): Long? {
         if (intent?.action != ACTION_OPEN_CD) return null
         return intent.getLongExtra(EXTRA_CD_ID, -1L).takeIf { it > 0L }
     }
 
+    /** Intent action and extra constants shared with `res/xml/shortcuts.xml` and the App Widget. */
     companion object {
         const val ACTION_SCAN = "com.cdstore.app.ACTION_SCAN"
         const val ACTION_SEARCH = "com.cdstore.app.ACTION_SEARCH"

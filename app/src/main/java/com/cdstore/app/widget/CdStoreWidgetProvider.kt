@@ -29,13 +29,29 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+/**
+ * Home-screen App Widget displaying collection summary stats (owned CDs, disc count, total value)
+ * and a featured CD with quick actions to open the CD, launch the scanner, log a play, or spin
+ * for a new random pick.
+ *
+ * **BroadcastReceiver / `goAsync()` lifecycle**: Because [AppWidgetProvider] extends
+ * `BroadcastReceiver`, its callbacks run on the main thread and the process may be killed as soon
+ * as `onReceive` returns. Both [onUpdate] and custom action branches in [onReceive] call
+ * [goAsync] before dispatching Room queries and bitmap decoding to [Dispatchers.IO], and always
+ * release the broadcast via `pending.finish()` in a `finally` block to prevent ANRs or leaks.
+ */
 class CdStoreWidgetProvider : AppWidgetProvider() {
 
+    /**
+     * Refreshes all active widget instances on system-scheduled updates or library mutations,
+     * preserving the currently displayed CD while updating stats and metadata.
+     */
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
+        // Extend the BroadcastReceiver lifecycle while DB queries and bitmap decode run on IO.
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -46,12 +62,18 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
                     forceNewPick = false
                 )
             } finally {
+                // Always finish the PendingResult so the system reclaims the broadcast cleanly.
                 pending.finish()
             }
         }
     }
 
+    /**
+     * Dispatches standard widget lifecycle broadcasts via `super` and handles custom button
+     * clicks ([ACTION_SPIN_WIDGET] and [ACTION_LOG_PLAY]) asynchronously with [goAsync].
+     */
     override fun onReceive(context: Context, intent: Intent) {
+        // Must run first so standard AppWidgetProvider callbacks (onUpdate, onDeleted, etc.) fire.
         super.onReceive(context, intent)
         val appCtx = context.applicationContext
         val manager = AppWidgetManager.getInstance(appCtx)
@@ -77,6 +99,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
                     try {
                         val app = appCtx as? CdStoreApplication
                         app?.repository?.recordPlay(cdId)
+                        // Pin the just-played CD so the user immediately sees its incremented play count.
                         updateWidgets(appCtx, manager, ids, forceNewPick = false, preferredCdId = cdId)
                     } finally {
                         pending.finish()
@@ -86,6 +109,13 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    /**
+     * Queries the owned collection, resolves the featured CD, decodes its rounded cover thumbnail,
+     * wires click [PendingIntent]s, and pushes updated [RemoteViews] to every active widget ID.
+     *
+     * @param forceNewPick When `true` (Spin button), picks a fresh random CD excluding the previous one.
+     * @param preferredCdId Optional CD ID to keep displayed (e.g., after logging a play).
+     */
     private suspend fun updateWidgets(
         context: Context,
         manager: AppWidgetManager,
@@ -97,6 +127,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         val allCds = app.database.cdDao().getAllCdsOnly()
         val owned = allCds.filter { !it.isWishlist }
         val totalDiscs = owned.sumOf { it.discCount.coerceAtLeast(1) }
+        // Prefer estimated collection value when available; otherwise fall back to purchase price sum.
         val totalValue = owned.mapNotNull { it.estimatedValue }.takeIf { it.isNotEmpty() }?.sum()
             ?: owned.mapNotNull { it.purchasePrice }.takeIf { it.isNotEmpty() }?.sum()
         val currency = app.appPreferences.appearanceSettings.value.currency
@@ -111,6 +142,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         val widgetPrefs = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
         val lastPickedId = widgetPrefs.getLong(KEY_LAST_PICKED_ID, -1L).takeIf { it > 0L }
 
+        // Selection priority: explicit preferredCdId -> last persisted pick (unless spinning) -> random pick.
         val picked = when {
             preferredCdId != null -> owned.firstOrNull { it.id == preferredCdId }
             !forceNewPick && lastPickedId != null -> owned.firstOrNull { it.id == lastPickedId }
@@ -129,6 +161,8 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
             decodeRoundedWidgetThumb(app.mediaStore.resolveFile(MediaCategory.COVER, fileName).absolutePath)
         }
 
+        // Distinct request codes (1001–1004) prevent PendingIntent collisions across buttons.
+        // Activity launches require FLAG_ACTIVITY_NEW_TASK when started from an App Widget context.
         val scanIntent = Intent(context, MainActivity::class.java).apply {
             action = MainActivity.ACTION_SCAN
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -214,9 +248,17 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_btn_spin, spinPending)
             manager.updateAppWidget(widgetId, views)
         }
+        // Safe to recycle now that updateAppWidget has marshalled the bitmap into Binder IPC.
         coverBitmap?.recycle()
     }
 
+    /**
+     * Downsamples, center-crops to a square, and clips rounded corners on a local cover image
+     * for [RemoteViews].
+     *
+     * Uses a two-pass `BitmapFactory` decode (`inJustDecodeBounds` -> power-of-2 `inSampleSize`
+     * targeting `<= 220px`) to stay well within RemoteViews Binder transaction size limits.
+     */
     private fun decodeRoundedWidgetThumb(path: String): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -234,6 +276,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
             val radius = size * 0.16f
+            // Draw the rounded destination mask first, then composite the centered square crop via SRC_IN.
             canvas.drawRoundRect(rect, radius, radius, paint)
             paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
             val srcLeft = (raw.width - size) / 2
@@ -255,6 +298,10 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         private const val WIDGET_PREFS = "cdstore_widget_state"
         private const val KEY_LAST_PICKED_ID = "last_picked_cd_id"
 
+        /**
+         * Broadcasts an [AppWidgetManager.ACTION_APPWIDGET_UPDATE] refresh whenever the CD
+         * library is mutated, no-oping immediately if no widget instances are pinned.
+         */
         fun requestUpdate(context: Context) {
             val appCtx = context.applicationContext
             val manager = AppWidgetManager.getInstance(appCtx)

@@ -8,12 +8,23 @@ import com.cdstore.app.util.DateUtils
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
+/**
+ * A cluster of two or more owned CD copies flagged as potential duplicates.
+ *
+ * @property reason Human-readable rule that grouped these copies (e.g., same MBID or barcode).
+ * @property label Display header derived from the first copy's title and artist.
+ */
 data class DuplicateAlbumGroup(
     val reason: String,
     val label: String,
     val copies: List<CdSummary>
 )
 
+/**
+ * Snapshot of all catalog hygiene findings produced by [LibraryHealthEngine.analyze].
+ *
+ * Owned CDs only — wishlist entries are excluded from every bucket.
+ */
 data class LibraryHealthReport(
     val ownedCount: Int = 0,
     val duplicateGroups: List<DuplicateAlbumGroup> = emptyList(),
@@ -24,6 +35,10 @@ data class LibraryHealthReport(
     val unrippedCds: List<CdSummary> = emptyList(),
     val overdueLoans: List<CdSummary> = emptyList()
 ) {
+    /**
+     * Total actionable catalog issues. Intentionally excludes [unrippedCds], since ripping
+     * physical discs to digital files is optional and tracked for convenience rather than hygiene.
+     */
     val totalIssuesCount: Int
         get() = duplicateGroups.size +
             missingCovers.size +
@@ -33,13 +48,28 @@ data class LibraryHealthReport(
             overdueLoans.size
 }
 
+/**
+ * Pure, stateless analyzer that audits the user's owned CD collection for duplicates,
+ * missing metadata, unripped discs, and overdue loans.
+ *
+ * Designed to run on a background dispatcher (see [LibraryHealthViewModel]) and remain
+ * deterministic for unit testing via the injectable [LocalDate] parameter.
+ */
 object LibraryHealthEngine {
 
+    /**
+     * Audits [summaries] in a single pass and groups duplicate owned CDs across three
+     * confidence tiers (MusicBrainz release ID, normalized barcode, and normalized artist+title).
+     *
+     * @param overdueLoanDays Minimum elapsed days since `loanedDate` to classify a loan as overdue.
+     * @param today Reference date for overdue-loan calculations (injectable for deterministic tests).
+     */
     fun analyze(
         summaries: List<CdSummary>,
         overdueLoanDays: Int = 30,
         today: LocalDate = LocalDate.now()
     ): LibraryHealthReport {
+        // Wishlist entries are aspirational and excluded from collection health metrics
         val owned = summaries.filter { !it.cd.isWishlist }
         if (owned.isEmpty()) return LibraryHealthReport()
 
@@ -56,6 +86,7 @@ object LibraryHealthEngine {
 
         for (summary in owned) {
             val cd = summary.cd
+            // A cover is considered present if either a locally cached image or remote URL exists
             if (cd.localCoverFileName.isNullOrBlank() && cd.coverArtUrl.isNullOrBlank()) {
                 missingCovers.add(summary)
             }
@@ -72,6 +103,7 @@ object LibraryHealthEngine {
                 unripped.add(summary)
             }
             if (cd.isLoanedOut) {
+                // Parse ISO or user-entered partial dates defensively; unparseable dates are skipped
                 val loanDate = DateUtils.parseFlexibleLocalDate(cd.loanedDate)
                 if (loanDate != null && ChronoUnit.DAYS.between(loanDate, today) >= overdueLoanDays) {
                     overdueLoans.add(summary)
@@ -91,7 +123,8 @@ object LibraryHealthEngine {
             }
         }
 
-        // Deduplicate overlapping duplicate groups by member ID set
+        // Deduplicate overlapping duplicate groups by exact member ID set so copies sharing
+        // MBID, barcode, and title/artist appear once under the highest-confidence reason
         val seenMemberSets = HashSet<Set<Long>>()
         val duplicateGroups = mutableListOf<DuplicateAlbumGroup>()
 
@@ -112,6 +145,7 @@ object LibraryHealthEngine {
             }
         }
 
+        // Order from strongest identity signal to fuzzy title+artist fallback
         collectGroups(byMbid, "Same MusicBrainz release")
         collectGroups(byBarcode, "Same barcode")
         collectGroups(byArtistTitle, "Same title & artist (possible alternate pressing)")
@@ -128,6 +162,7 @@ object LibraryHealthEngine {
         )
     }
 
+    /** Normalizes text to lowercase alphanumeric words so punctuation/spacing differences still match. */
     private fun normalizeForDup(raw: String): String {
         return raw.trim().lowercase().replace(NON_ALNUM_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim()
     }

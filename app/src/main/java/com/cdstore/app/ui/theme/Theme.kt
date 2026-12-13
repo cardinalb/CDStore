@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.cdstore.app.data.local.AppCurrency
 import com.cdstore.app.data.local.AppThemeMode
 
+// Fallback Material 3 brand palettes used when Material You dynamic color is off or unsupported.
 private val LightColors = lightColorScheme(
     primary = Color(0xFF2B4593),
     onPrimary = Color(0xFFFFFFFF),
@@ -68,10 +69,22 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6)
 )
 
+/** Fixed semantic amber used for star ratings across both light/dark and dynamic themes. */
 val StarAmber = Color(0xFFF59E0B)
 
+/**
+ * Provides the user's selected display currency ([AppCurrency]) down the Compose hierarchy
+ * so price labels stay reactive without plumbing currency through every composable signature.
+ */
 val LocalAppCurrency = compositionLocalOf { AppCurrency.GBP }
 
+/**
+ * Top-level Material 3 theme wrapper for CDStore.
+ *
+ * Resolves [themeMode] against system dark mode, opts into Material You wallpaper-derived
+ * dynamic color on Android 12+ (`API 31+`) when [dynamicColor] is enabled, and publishes
+ * [currency] via [LocalAppCurrency].
+ */
 @Composable
 fun CdStoreTheme(
     themeMode: AppThemeMode = AppThemeMode.SYSTEM,
@@ -86,6 +99,7 @@ fun CdStoreTheme(
     }
 
     val colorScheme = when {
+        // Material You dynamic color APIs require Android 12 (API 31) or higher.
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)

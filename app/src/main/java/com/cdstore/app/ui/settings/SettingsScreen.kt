@@ -88,6 +88,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+/**
+ * Application settings and library-maintenance screen.
+ *
+ * Reads and persists user preferences directly through [AppPreferences] and [UserAgentPreferences],
+ * and invokes [CdRepository] for storage inspection, orphan media cleanup, and bulk shelf/tag
+ * rename/merge operations.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -97,6 +104,8 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onOpenAbout: () -> Unit = {}
 ) {
+    // --- State, Persistence & Permission Launchers ---
+
     val appearance by appPreferences.appearanceSettings.collectAsStateWithLifecycle()
     val distinctLocations by repository.observeDistinctLocations().collectAsStateWithLifecycle(initialValue = emptyList())
     val distinctTags by repository.observeDistinctTags().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -116,6 +125,7 @@ fun SettingsScreen(
     var renameTagTarget by remember { mutableStateOf<String?>(null) }
     var shelfTagStatus by remember { mutableStateOf<String?>(null) }
 
+    // Run disk scan and Android Keystore decryption off the main thread on initial entry.
     LaunchedEffect(Unit) {
         storageUsage = repository.inspectStorageUsage()
         discogsTokenInput = withContext(Dispatchers.IO) { appPreferences.getDiscogsToken() }
@@ -128,6 +138,7 @@ fun SettingsScreen(
     var loanRemindersEnabled by remember { mutableStateOf(appPreferences.isLoanReminderEnabled()) }
     var loanReminderDays by remember { mutableStateOf(appPreferences.getLoanReminderDays()) }
 
+    // Only enable and schedule LoanReminderWorker once POST_NOTIFICATIONS is granted on Android 13+.
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -137,6 +148,8 @@ fun SettingsScreen(
             LoanReminderWorker.applySchedule(context, true)
         }
     }
+
+    // --- Screen Layout ---
 
     Scaffold(
         topBar = {
@@ -167,7 +180,7 @@ fun SettingsScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // 1. Appearance & Display
+                // --- 1. Appearance, Layout Density & Currency ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -200,6 +213,7 @@ fun SettingsScreen(
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
+                        // Material You wallpaper dynamic colors are only supported on Android 12 (API 31)+.
                         val supportsDynamicColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -269,6 +283,7 @@ fun SettingsScreen(
                                     selected = appearance.currency == curr,
                                     onClick = {
                                         appPreferences.setCurrency(curr)
+                                        // Refresh home screen widgets so formatted portfolio values reflect the new currency.
                                         CdStoreWidgetProvider.requestUpdate(context)
                                     },
                                     label = { Text(curr.displayLabel) }
@@ -278,7 +293,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2. Overdue Loan Reminders
+                // --- 2. Overdue Loan Reminders (WorkManager) ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -346,7 +361,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 3. Discogs Personal Access Token
+                // --- 3. Discogs Personal Access Token (Keystore-Encrypted) ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -421,10 +436,12 @@ fun SettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     scope.launch {
+                                        // Encrypt/persist on IO; if Keystore fails, setDiscogsToken returns false and preserves prior state.
                                         val ok = withContext(Dispatchers.IO) {
                                             appPreferences.setDiscogsToken(discogsTokenInput)
                                         }
                                         if (ok) {
+                                            // Re-read to reflect trimmed/normalized storage value in the text field.
                                             discogsTokenInput = withContext(Dispatchers.IO) {
                                                 appPreferences.getDiscogsToken()
                                             }
@@ -443,7 +460,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4. MusicBrainz User-Agent Contact
+                // --- 4. MusicBrainz User-Agent Contact ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -499,6 +516,7 @@ fun SettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     userAgentPreferences.setContact(contactInput)
+                                    // Re-read normalized contact (falls back to default if blank) so the preview matches HTTP headers.
                                     contactInput = userAgentPreferences.getContact()
                                     activeUserAgent = MusicBrainzUserAgent.format(contact = contactInput)
                                     userAgentSavedNote = true
@@ -510,7 +528,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5. Storage & Orphan Media Cleaner
+                // --- 5. Storage Usage & Orphan Media Cleaner ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -561,6 +579,7 @@ fun SettingsScreen(
                                 scope.launch {
                                     isCleaningStorage = true
                                     val result = repository.cleanOrphanMediaAndCache()
+                                    // Re-scan after deletion so the displayed file counts and byte totals update immediately.
                                     storageUsage = repository.inspectStorageUsage()
                                     storageCleanBanner = "Removed ${result.deletedOrphansCount} orphan file(s) and freed ${formatBytes(result.freedBytes)}."
                                     isCleaningStorage = false
@@ -576,7 +595,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5b. Global Shelf & Tag Manager
+                // --- 5b. Global Shelf & Tag Manager ---
                 if (distinctLocations.isNotEmpty() || distinctTags.isNotEmpty()) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -665,7 +684,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 6. About CDStore
+                // --- 6. About CDStore ---
                 Card(
                     onClick = onOpenAbout,
                     modifier = Modifier.fillMaxWidth(),
@@ -717,6 +736,8 @@ fun SettingsScreen(
         }
     }
 
+    // --- Shelf & Tag Rename / Merge / Remove Dialogs ---
+
     renameLocationTarget?.let { oldLoc ->
         var newLocInput by remember(oldLoc) { mutableStateOf(oldLoc) }
         AlertDialog(
@@ -747,6 +768,7 @@ fun SettingsScreen(
                             renameLocationTarget = null
                         }
                     },
+                    // Case-sensitive check allows casing-only fixes (e.g., "shelf a" -> "Shelf A").
                     enabled = newLocInput.isNotBlank() && !newLocInput.trim().equals(oldLoc.trim(), ignoreCase = false)
                 ) {
                     Text("Apply")
@@ -782,6 +804,7 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             scope.launch {
+                                // Passing null removes the tag from every CD rather than renaming it.
                                 val updated = repository.renameOrMergeTag(oldTag, null)
                                 shelfTagStatus = "Removed tag \"#$oldTag\" from $updated CD(s)."
                                 renameTagTarget = null
@@ -804,6 +827,7 @@ fun SettingsScreen(
                             renameTagTarget = null
                         }
                     },
+                    // Case-sensitive check allows fixing capitalization on an existing tag.
                     enabled = newTagInput.isNotBlank() && !newTagInput.trim().equals(oldTag.trim(), ignoreCase = false)
                 ) {
                     Text("Save")
@@ -818,6 +842,10 @@ fun SettingsScreen(
     }
 }
 
+/**
+ * Formats a byte count into KB or MB for storage summary UI.
+ * Positive sub-kilobyte totals clamp to `"1 KB"` so non-empty caches do not display as `"0 KB"`.
+ */
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 KB"
     val kb = bytes / 1024.0

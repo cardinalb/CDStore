@@ -18,12 +18,26 @@ import com.cdstore.app.data.media.MediaCategory
 import com.cdstore.app.data.media.MediaStorage
 import java.io.OutputStream
 
+/**
+ * Ranking strategy and display copy used when selecting CDs for a 3×3 shareable collage.
+ *
+ * @property label Short UI label for mode pickers/chips.
+ * @property heading Banner title rendered at the top of the exported collage PNG.
+ */
 enum class CollageMode(val label: String, val heading: String) {
     TOP_RATED("Top Rated", "My Top Rated CDs"),
     MOST_PLAYED("Most Played", "My Most Played CDs"),
     RECENTLY_ADDED("Recent Hauls", "My Recent CD Additions")
 }
 
+/**
+ * Renders shareable PNG graphics directly onto off-screen Android [Bitmap]/[Canvas] surfaces:
+ * - A 1200×1360 3×3 collection collage ([generateCollagePng]).
+ * - A 1080×1350 portrait "Now Spinning" single-album card ([generateNowSpinningCardPng]).
+ *
+ * All decoded cover bitmaps and the output canvas bitmap are explicitly recycled after drawing/
+ * compression to keep peak native memory bounded on lower-RAM devices.
+ */
 object CollageGenerator {
 
     private const val WIDTH = 1200
@@ -32,6 +46,10 @@ object CollageGenerator {
     private const val HEADER_HEIGHT = 128
     private const val GAP = 20
 
+    /**
+     * Selects up to [maxCount] owned (non-wishlist) CDs ordered according to [mode].
+     * Ties in [CollageMode.TOP_RATED] prefer CDs with local cover art so the grid stays visual.
+     */
     fun selectCdsForCollage(allCds: List<CdEntity>, mode: CollageMode, maxCount: Int = 9): List<CdEntity> {
         val owned = allCds.filter { !it.isWishlist }
         if (owned.isEmpty()) return emptyList()
@@ -51,6 +69,14 @@ object CollageGenerator {
         return sorted.take(maxCount)
     }
 
+    // --- 3x3 Collection Collage ---
+
+    /**
+     * Renders a 1200×1360 dark-themed 3×3 album collage as a lossless PNG into [outputStream].
+     * Empty grid slots (when fewer than 9 owned CDs exist) are left as subtle placeholder tiles.
+     *
+     * @return The number of CDs included in the collage (`0..9`).
+     */
     fun generateCollagePng(
         cds: List<CdEntity>,
         mode: CollageMode,
@@ -103,6 +129,7 @@ object CollageGenerator {
             subtitlePaint
         )
 
+        // Compute square tile dimension to fit 3 columns + 2 inter-tile gaps inside horizontal padding.
         val tileSize = (WIDTH - PADDING * 2 - GAP * 2) / 3f
         val srcRect = Rect()
         val dstRect = RectF()
@@ -122,10 +149,11 @@ object CollageGenerator {
             if (cover != null) {
                 srcRect.set(0, 0, cover.width, cover.height)
                 canvas.drawBitmap(cover, srcRect, dstRect, thumbPaint)
+                // Recycle each tile immediately so at most one cover bitmap is resident at a time.
                 cover.recycle()
             }
 
-            // Bottom caption scrim
+            // Semi-transparent bottom caption scrim for legible title/artist over bright cover art.
             val scrimHeight = 68f
             labelRect.set(left, top + tileSize - scrimHeight, left + tileSize, top + tileSize)
             canvas.drawRect(labelRect, labelBgPaint)
@@ -154,8 +182,12 @@ object CollageGenerator {
         return selected.size
     }
 
+    // --- "Now Spinning" Share Card ---
+
     /**
-     * Generates a shareable 1080×1350 vertical "Now Spinning" image card for a single CD.
+     * Generates a shareable 1080×1350 (4:5 portrait, social-feed friendly) "Now Spinning" PNG card
+     * for a single CD, including cover art, release metadata, optional star rating, and up to
+     * 3 opening tracks sorted by disc/track number.
      */
     fun generateNowSpinningCardPng(
         cd: CdEntity,
@@ -284,11 +316,19 @@ object CollageGenerator {
         }
     }
 
+    // --- Bitmap Decoding & Text Layout Helpers ---
+
+    /**
+     * Decodes a cached cover image subsampled to at most ~2× [targetPx] along each axis so full-res
+     * camera/download covers don't spike heap usage while preserving crisp downscale filtering.
+     * Returns `null` if the file is missing, unreadable, or not a valid image.
+     */
     private fun decodeTileCover(fileName: String?, mediaStorage: MediaStorage, targetPx: Int): Bitmap? {
         if (fileName.isNullOrBlank()) return null
         return try {
             val file = mediaStorage.resolveFile(MediaCategory.COVER, fileName)
             if (!file.exists() || !file.isFile) return null
+            // Two-pass decode: probe dimensions without allocating pixels, then choose a power-of-2 sample size.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -305,6 +345,7 @@ object CollageGenerator {
         }
     }
 
+    /** Truncates [text] with a trailing ellipsis so its rendered width fits within [maxWidth] pixels. */
     private fun truncate(text: String, paint: Paint, maxWidth: Float): String {
         if (text.isEmpty() || paint.measureText(text) <= maxWidth) return text
         val ellipsisWidth = paint.measureText("…")

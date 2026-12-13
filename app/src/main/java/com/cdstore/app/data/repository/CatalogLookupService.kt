@@ -12,12 +12,26 @@ import com.cdstore.app.data.remote.LookupSource
 import com.cdstore.app.data.remote.MusicBrainzClient
 import com.cdstore.app.data.remote.ReleaseSearchCandidate
 
+/**
+ * Coordinates remote release catalog lookups and Discogs market-value refreshes.
+ *
+ * All search entry points follow a **MusicBrainz-first, Discogs-fallback** strategy:
+ * 1. Query MusicBrainz first (requires no user token and yields rich release/track metadata).
+ * 2. If MusicBrainz returns no candidates (empty list or failure) *and* the user has configured
+ *    a Discogs Personal Access Token via [PreferencesGateway], fall back to Discogs.
+ * 3. Error precedence: if MusicBrainz succeeded with zero results and Discogs subsequently failed
+ *    (e.g., invalid token or rate limit), the Discogs failure is surfaced so the UI can report it;
+ *    otherwise the original MusicBrainz result is returned.
+ */
 class CatalogLookupService(
     private val cdDao: CdDao,
     private val musicBrainzClient: MusicBrainzClient,
     private val discogsClient: DiscogsClient,
     private val preferences: PreferencesGateway
 ) {
+    /**
+     * Searches remote catalogs by UPC/EAN barcode using the MusicBrainz -> Discogs fallback order.
+     */
     suspend fun lookupByBarcode(rawBarcode: String): Result<List<ReleaseSearchCandidate>> {
         val mbResult = musicBrainzClient.searchByBarcode(rawBarcode)
         val mbList = mbResult.getOrNull()
@@ -30,6 +44,7 @@ class CatalogLookupService(
             if (discogsResult.isSuccess && !discogsResult.getOrNull().isNullOrEmpty()) {
                 return discogsResult
             }
+            // Prefer surfacing a Discogs error when MusicBrainz simply had no matches, so auth/quota issues aren't hidden.
             if (discogsResult.isFailure && mbResult.isSuccess) {
                 return discogsResult
             }
@@ -37,6 +52,10 @@ class CatalogLookupService(
         return mbResult
     }
 
+    /**
+     * Searches remote catalogs by record-label catalog number using the MusicBrainz -> Discogs
+     * fallback order.
+     */
     suspend fun lookupByCatalogNumber(rawCatNo: String): Result<List<ReleaseSearchCandidate>> {
         val mbResult = musicBrainzClient.searchByCatalogNumber(rawCatNo)
         val mbList = mbResult.getOrNull()
@@ -56,6 +75,10 @@ class CatalogLookupService(
         return mbResult
     }
 
+    /**
+     * Searches remote catalogs by album [title] and [artist] using the MusicBrainz -> Discogs
+     * fallback order.
+     */
     suspend fun searchCatalog(title: String, artist: String): Result<List<ReleaseSearchCandidate>> {
         val mbResult = musicBrainzClient.searchByTitleAndArtist(title, artist)
         val mbList = mbResult.getOrNull()
@@ -75,6 +98,12 @@ class CatalogLookupService(
         return mbResult
     }
 
+    /**
+     * Fetches full release metadata, tracklist, and cover art URLs for a chosen search [candidate],
+     * routing to [DiscogsClient] or [MusicBrainzClient] based on [ReleaseSearchCandidate.source].
+     *
+     * @param fallbackBarcode Original scanned barcode to preserve if the remote release omits one.
+     */
     suspend fun fetchCandidateDetails(
         candidate: ReleaseSearchCandidate,
         fallbackBarcode: String = ""
@@ -97,6 +126,15 @@ class CatalogLookupService(
         }
     }
 
+    /**
+     * Fetches a Discogs marketplace valuation for [cd] in the user's configured currency and
+     * persists the result to Room.
+     *
+     * If Discogs returns a price in a different currency (`estimate.currencyMismatch == true`),
+     * the valuation is intentionally **not** persisted so portfolio totals stay currency-consistent;
+     * however, a newly discovered `discogsReleaseId` is still cached on the CD to accelerate
+     * subsequent lookups.
+     */
     suspend fun refreshDiscogsEstimatedValue(cd: CdEntity): Result<DiscogsValueEstimate?> {
         val token = preferences.getDiscogsToken()
         val targetCurrency = preferences.currentCurrency()
@@ -118,6 +156,7 @@ class CatalogLookupService(
                     updatedAt = System.currentTimeMillis()
                 )
             } else if (cd.discogsReleaseId == null) {
+                // Currency didn't match, so skip saving the price, but retain the matched Discogs ID.
                 cdDao.updateDiscogsReleaseId(
                     id = cd.id,
                     discogsReleaseId = estimate.discogsReleaseId,

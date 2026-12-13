@@ -59,6 +59,15 @@ import com.cdstore.app.data.remote.LookupSource
 import com.cdstore.app.data.remote.ReleaseSearchCandidate
 import com.cdstore.app.ui.components.AlbumCoverImage
 
+// --- Viewfinder & Permission Fallback ---
+
+/**
+ * Semi-transparent framing overlay drawn above the live camera preview.
+ *
+ * Uses a wide, shallow reticle in Spine OCR mode (matching the OCR ROI band) and a taller
+ * rectangle in barcode mode, positioned slightly above vertical center so it stays clear of
+ * the bottom status/controls card.
+ */
 @Composable
 internal fun ScannerViewfinderOverlay(
     isOcrMode: Boolean,
@@ -70,9 +79,11 @@ internal fun ScannerViewfinderOverlay(
         val maxBoxHeight = size.height * if (isOcrMode) 0.24f else 0.42f
         val boxHeight = minOf(boxWidth * if (isOcrMode) 0.28f else 0.56f, maxBoxHeight)
         val left = (size.width - boxWidth) / 2f
+        // Shift slightly upward (dividing by 2.25 instead of 2) to leave room for the bottom card
         val top = ((size.height - boxHeight) / 2.25f)
             .coerceIn(size.height * 0.14f, (size.height - boxHeight).coerceAtLeast(0f))
 
+        // Draw four scrim rectangles around the cutout to avoid needing offscreen blend-mode compositing
         val scrim = Color.Black.copy(alpha = 0.45f)
         drawRect(color = scrim, topLeft = Offset.Zero, size = Size(size.width, top))
         drawRect(
@@ -95,6 +106,7 @@ internal fun ScannerViewfinderOverlay(
             style = Stroke(width = 5f)
         )
 
+        // Center alignment laser: amber for Spine OCR, cyan for Barcode scanning
         drawLine(
             color = if (isOcrMode) Color(0xFFF59E0B).copy(alpha = 0.85f) else Color(0xFF38BDF8).copy(alpha = 0.85f),
             start = Offset(left + 20f, top + boxHeight / 2f),
@@ -104,6 +116,10 @@ internal fun ScannerViewfinderOverlay(
     }
 }
 
+/**
+ * Fallback view shown when camera permission has not been granted, still letting users type
+ * codes manually or jump straight to text-based catalog search.
+ */
 @Composable
 internal fun CameraPermissionPrompt(
     onRequestPermission: () -> Unit,
@@ -158,6 +174,13 @@ internal fun CameraPermissionPrompt(
     }
 }
 
+// --- Release Edition Selection Card ---
+
+/**
+ * Displays a single MusicBrainz or Discogs release candidate when a barcode, catalog number,
+ * or text search returns multiple editions. Shows an "Owned" badge if already in the library
+ * and includes required attribution for Discogs-sourced entries.
+ */
 @Composable
 fun ReleaseCandidateCard(
     candidate: ReleaseSearchCandidate,
@@ -284,6 +307,12 @@ fun ReleaseCandidateCard(
     }
 }
 
+// --- Scanner Input & Batch Defaults Dialogs ---
+
+/**
+ * Dialog for manually typing a UPC/EAN barcode or CD spine catalog number, adjusting the
+ * soft keyboard type (`Number` vs `Text`) and helper copy to match the active scanner mode.
+ */
 @Composable
 internal fun ManualCodeDialog(
     isCatalogMode: Boolean,
@@ -339,6 +368,10 @@ internal fun ManualCodeDialog(
     )
 }
 
+/**
+ * Dialog for configuring the default shelf location and disc condition automatically applied
+ * to every CD saved during Batch Scan or resolved from the Offline Store Queue.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BatchDefaultsDialog(

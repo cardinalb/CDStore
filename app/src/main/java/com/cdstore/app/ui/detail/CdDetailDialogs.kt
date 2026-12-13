@@ -41,6 +41,12 @@ import com.cdstore.app.ui.components.IsoDateTextField
 import com.cdstore.app.util.PriceUtils
 import java.time.LocalDate
 
+/**
+ * Confirmation dialog for removing a CD from the library.
+ *
+ * Deletion uses an undoable soft-delete flow handled by the collection snackbar, so this prompt
+ * reassures the user that an immediate undo is available.
+ */
 @Composable
 internal fun DeleteCdDialog(
     title: String,
@@ -67,6 +73,10 @@ internal fun DeleteCdDialog(
     )
 }
 
+/**
+ * Radio-button picker for selecting a Goldmine-style disc or case/booklet [CdCondition] grade.
+ * Selecting any row immediately commits the choice and closes the dialog.
+ */
 @Composable
 internal fun ConditionPickerDialog(
     title: String,
@@ -103,6 +113,14 @@ internal fun ConditionPickerDialog(
     )
 }
 
+/**
+ * Inline editor for a CD's digital rip status, audio format (with quick preset chips), and rip date.
+ *
+ * Defaults to `"FLAC"` and today's ISO date when marking an unripped disc as ripped, and exposes
+ * a "Mark Unripped" reset action when [cd] is already flagged as ripped.
+ *
+ * @param onSave Invoked with `(isRipped, ripFormat, rippedDate)` — passing `(false, "", null)` clears rip status.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RipStatusDialog(
@@ -157,6 +175,12 @@ internal fun RipStatusDialog(
     )
 }
 
+/**
+ * Reusable currency-aware decimal input dialog used for both purchase price and estimated market value.
+ *
+ * Filters keystrokes via [PriceUtils.filterDecimalInput] and exposes a "Clear" action (passing `null`
+ * to [onSave]) whenever [initialAmount] is already populated.
+ */
 @Composable
 internal fun AmountInputDialog(
     title: String,
@@ -196,6 +220,12 @@ internal fun AmountInputDialog(
     )
 }
 
+/**
+ * Inline editor for purchase provenance: store/source name and optional ISO-8601 purchase date
+ * with a one-tap "Today" shortcut.
+ *
+ * @param onSave Invoked with `(purchaseDate, purchaseStore)`.
+ */
 @Composable
 internal fun PurchaseDetailsDialog(
     initialStore: String,
@@ -239,6 +269,14 @@ internal fun PurchaseDetailsDialog(
     )
 }
 
+/**
+ * Inline loan-tracker dialog for recording who borrowed a CD and on what ISO date.
+ *
+ * When [cd] is currently loaned out, displays a "Mark Returned" shortcut that clears both borrower
+ * and date by invoking `onSave("", null)`.
+ *
+ * @param onSave Invoked with `(loanedTo, loanedDate)`.
+ */
 @Composable
 internal fun LoanCdDialog(
     cd: CdEntity,
@@ -283,6 +321,14 @@ internal fun LoanCdDialog(
     )
 }
 
+/**
+ * Dialog shown when promoting a wishlist item into the owned collection ("Bought It!").
+ *
+ * Collects initial price paid, shelf location, and disc condition (defaulting [CdCondition.UNSPECIFIED]
+ * to [CdCondition.VERY_GOOD_PLUS] since newly acquired copies typically get graded).
+ *
+ * @param onConfirm Invoked with `(condition, purchasePrice, location)`.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MoveWishlistDialog(
@@ -341,6 +387,10 @@ internal fun MoveWishlistDialog(
     )
 }
 
+/**
+ * Prompt for logging a listening session with an optional free-text context note
+ * (e.g., playback system or venue) trimmed before saving.
+ */
 @Composable
 internal fun LogPlayNoteDialog(
     onConfirm: (String) -> Unit,

@@ -46,6 +46,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cdstore.app.data.remote.CdLookupDetails
 import com.cdstore.app.ui.scanner.ReleaseCandidateCard
 
+/**
+ * Remote catalog search screen for locating CD pressings on MusicBrainz and Discogs by artist/title
+ * or spine catalog number. Supports client-side country and decade refinement chips on returned
+ * candidates and highlights pressings whose MusicBrainz Release ID is already owned locally.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CatalogSearchScreen(
@@ -56,6 +61,7 @@ fun CatalogSearchScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    // Consume the one-shot draft before navigating so returning to this screen does not re-trigger it.
     LaunchedEffect(uiState.resolvedDraft) {
         val draft = uiState.resolvedDraft ?: return@LaunchedEffect
         viewModel.consumeResolvedDraft()
@@ -86,6 +92,7 @@ fun CatalogSearchScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
             ) {
+                // --- Search Query Form ---
                 Text(
                     text = "Search MusicBrainz & Discogs by artist/title, or enter a spine catalog # (e.g., EK 38112) to pinpoint an exact pressing.",
                     style = MaterialTheme.typography.bodySmall,
@@ -140,6 +147,8 @@ fun CatalogSearchScreen(
                     )
                 }
 
+                // --- Post-Search Country & Decade Filter Chips ---
+                // Only render refinement chips when multiple pressings span >1 country or decade.
                 if (uiState.results.size > 1 &&
                     (uiState.availableCountries.size > 1 || uiState.availableDecades.size > 1)
                 ) {
@@ -164,6 +173,7 @@ fun CatalogSearchScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                // --- Search Results & Status States ---
                 when {
                     uiState.isSearching || uiState.isLoadingDetails -> {
                         Box(

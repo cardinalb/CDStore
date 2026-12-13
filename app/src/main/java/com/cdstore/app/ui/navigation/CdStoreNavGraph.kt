@@ -39,36 +39,59 @@ import com.cdstore.app.ui.stats.StatsScreen
 import com.cdstore.app.ui.stats.StatsViewModel
 import kotlinx.serialization.Serializable
 
+// --- Type-Safe Navigation Routes ---
+
+/** Root destination displaying the owned CD collection and wishlist tabs. */
 @Serializable
 data object CollectionRoute
 
+/** Barcode scanner destination; [wishlist] presets whether scanned items save to the wishlist. */
 @Serializable
 data class ScanRoute(val wishlist: Boolean = false)
 
+/** Online catalog search (MusicBrainz/Discogs); [wishlist] presets the target list for new entries. */
 @Serializable
 data class SearchRoute(val wishlist: Boolean = false)
 
+/** Collection statistics and analytics dashboard with interactive drill-downs. */
 @Serializable
 data object StatsRoute
 
+/** Library health audit screen highlighting missing metadata, artwork, or duplicates. */
 @Serializable
 data object HealthRoute
 
+/** Local export/import and Google Drive backup sync screen. */
 @Serializable
 data object BackupRoute
 
+/** App preferences (theme, currency, User-Agent, scanner, and catalog settings). */
 @Serializable
 data object SettingsRoute
 
+/** App version, diagnostics, and project info screen. */
 @Serializable
 data object AboutRoute
 
+/** Third-party open-source attribution and license notices screen. */
 @Serializable
 data object OpenSourceLicensesRoute
 
+/** Detail view for a single CD identified by its Room primary key [cdId]. */
 @Serializable
 data class DetailRoute(val cdId: Long)
 
+/**
+ * Create-or-edit form destination.
+ *
+ * @property cdId Existing CD primary key to edit, or `-1L` when creating a new CD.
+ * @property fromDraft When `true`, consumes the one-shot [CdStoreApplication.pendingLookupDraft]
+ *   populated by [ScanRoute] or [SearchRoute] to prefill the form.
+ * @property barcode Optional prefilled barcode when falling back from scanner to manual entry.
+ * @property wishlist Initial wishlist flag for newly created CDs.
+ * @property returnToScanner When `true` (batch scan mode), saving pops directly back to the
+ *   scanner instead of opening the newly saved CD's detail screen.
+ */
 @Serializable
 data class AddEditRoute(
     val cdId: Long = -1L,
@@ -78,6 +101,20 @@ data class AddEditRoute(
     val returnToScanner: Boolean = false
 )
 
+/**
+ * Root Compose [NavHost] wiring all app screens, ViewModel factories, deep-link intents,
+ * and cross-screen state handoffs.
+ *
+ * Cross-screen handoff mechanisms owned here:
+ * - **Shortcut & widget deep-links**: [shortcutAction] and [openCdId] are consumed once before
+ *   navigating so recompositions or configuration changes never replay them.
+ * - **Random picker trigger**: `ACTION_RANDOM` pops to [CollectionRoute] and flips an in-memory
+ *   flag consumed by `CollectionScreen`.
+ * - **Stats drill-downs**: `StatsScreen` stores a [StatsDrillDown] target and pops back to
+ *   [CollectionRoute], where a `LaunchedEffect` applies the filter to `CollectionViewModel`.
+ * - **Lookup drafts**: Scan/Search write rich metadata to [CdStoreApplication.pendingLookupDraft]
+ *   and navigate to [AddEditRoute] with `fromDraft = true`, which consumes it once per back-stack entry.
+ */
 @Composable
 fun CdStoreNavGraph(
     app: CdStoreApplication,
@@ -91,9 +128,12 @@ fun CdStoreNavGraph(
     var triggerRandomPicker by remember { mutableStateOf(false) }
     var pendingStatsDrillDown by remember { mutableStateOf<StatsDrillDown?>(null) }
 
+    // --- Deep-Link & Shortcut Dispatch ---
+
     LaunchedEffect(shortcutAction) {
         when (shortcutAction) {
             MainActivity.ACTION_SCAN -> {
+                // Consume before navigating so a recomposition cannot enqueue a duplicate transition.
                 onConsumeShortcutAction()
                 navController.navigate(ScanRoute()) {
                     launchSingleTop = true
@@ -107,6 +147,7 @@ fun CdStoreNavGraph(
             }
             MainActivity.ACTION_RANDOM -> {
                 onConsumeShortcutAction()
+                // Return to the collection root before triggering the random-picker sheet/dialog.
                 navController.popBackStack(CollectionRoute, inclusive = false)
                 triggerRandomPicker = true
             }
@@ -121,6 +162,8 @@ fun CdStoreNavGraph(
         }
     }
 
+    // --- Navigation Graph Destinations ---
+
     NavHost(
         navController = navController,
         startDestination = CollectionRoute
@@ -131,6 +174,7 @@ fun CdStoreNavGraph(
             )
             val appearance by app.appPreferences.appearanceSettings.collectAsStateWithLifecycle()
 
+            // Consume one-shot drill-down filters handed off from StatsScreen when popping back.
             LaunchedEffect(pendingStatsDrillDown) {
                 val drill = pendingStatsDrillDown ?: return@LaunchedEffect
                 pendingStatsDrillDown = null
@@ -183,6 +227,7 @@ fun CdStoreNavGraph(
                 appPreferences = app.appPreferences,
                 onNavigateBack = { navController.popBackStack() },
                 onDraftReady = { draft, returnToScanner ->
+                    // Hand off large lookup details via Application cache rather than route args.
                     app.pendingLookupDraft = draft
                     navController.navigate(
                         AddEditRoute(
@@ -238,6 +283,7 @@ fun CdStoreNavGraph(
                 onOpenCdDetail = { cdId -> navController.navigate(DetailRoute(cdId)) },
                 onOpenLibraryHealth = { navController.navigate(HealthRoute) },
                 onDrillDown = { drill ->
+                    // Stage the filter target and pop back to CollectionRoute, which applies it.
                     pendingStatsDrillDown = drill
                     navController.popBackStack(CollectionRoute, inclusive = false)
                 }
@@ -274,6 +320,8 @@ fun CdStoreNavGraph(
             val cdId = args.cdId.takeIf { it > 0L }
             val barcode = args.barcode.ifBlank { null }
 
+            // Keyed by NavBackStackEntry.id so the one-shot lookup draft is consumed exactly once
+            // for this screen visit and retained across recompositions.
             val initialDraft = remember(entry.id) {
                 if (args.fromDraft) app.consumePendingLookupDraft() else null
             }
@@ -293,8 +341,11 @@ fun CdStoreNavGraph(
                 onNavigateBack = { navController.popBackStack() },
                 onSaved = { savedId ->
                     if (args.returnToScanner) {
+                        // Batch scanning flow: return immediately to ScanScreen for the next CD.
                         navController.popBackStack()
                     } else {
+                        // Open the saved CD while clearing intermediate Scan/Search/AddEdit entries
+                        // so Back returns directly to the Collection screen.
                         navController.navigate(DetailRoute(savedId)) {
                             popUpTo(CollectionRoute) { inclusive = false }
                         }

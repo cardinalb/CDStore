@@ -60,6 +60,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Interactive square (`1:1`) album cover cropper dialog supporting pinch-to-zoom (`1x..5x`),
+ * drag-to-pan, 90° clockwise rotation, and a rule-of-thirds framing grid.
+ *
+ * On confirmation, renders the framed square offscreen at `1000 × 1000` pixels on
+ * [Dispatchers.Default] and delivers the resulting bitmap to [onConfirmCrop]. Any intermediate
+ * rotated bitmap created by this dialog is safely recycled on disposal—or deferred until an
+ * in-flight background crop completes—without ever recycling the caller-owned [sourceBitmap].
+ */
 @Composable
 fun CoverCropDialog(
     sourceBitmap: Bitmap,
@@ -73,6 +82,7 @@ fun CoverCropDialog(
     var isCropping by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    // Reuse sourceBitmap at 0° to avoid an unnecessary copy; allocate a rotated copy for 90°/180°/270°.
     val rotatedBitmap = remember(sourceBitmap, rotationDegrees) {
         if (rotationDegrees % 360f == 0f) {
             sourceBitmap
@@ -81,6 +91,8 @@ fun CoverCropDialog(
             Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, matrix, true)
         }
     }
+    // Coordinate safe bitmap recycling between DisposableEffect (Main thread) and renderCroppedSquare
+    // (Dispatchers.Default) so rotating or dismissing mid-crop never recycles a bitmap still being drawn.
     val croppingInFlight = remember(rotatedBitmap) { AtomicBoolean(false) }
     val pendingRecycle = remember(rotatedBitmap) { AtomicBoolean(false) }
 
@@ -121,6 +133,8 @@ fun CoverCropDialog(
                         .pointerInput(rotatedBitmap) {
                             detectTransformGestures { _, pan, gestureZoom, _ ->
                                 val newZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
+                                // Allow panning across the zoomed overflow plus 40% extra slack so
+                                // off-center or rectangular source photos can still be framed cleanly.
                                 val maxPanX = viewportSize.width * (newZoom - 1f) / 2f + viewportSize.width * 0.4f
                                 val maxPanY = viewportSize.height * (newZoom - 1f) / 2f + viewportSize.height * 0.4f
                                 zoom = newZoom
@@ -190,6 +204,7 @@ fun CoverCropDialog(
                 onClick = {
                     if (isCropping) return@Button
                     isCropping = true
+                    // Snapshot gesture state and bitmap handles on the Main thread before dispatching work.
                     val snapshotBitmap = rotatedBitmap
                     val inFlightFlag = croppingInFlight
                     val deferRecycleFlag = pendingRecycle
@@ -212,6 +227,7 @@ fun CoverCropDialog(
                             }
                         } finally {
                             inFlightFlag.set(false)
+                            // Recycle now if DisposableEffect deferred recycling while the crop was running.
                             if (deferRecycleFlag.get() && snapshotBitmap !== sourceBitmap && !snapshotBitmap.isRecycled) {
                                 snapshotBitmap.recycle()
                             }
@@ -232,6 +248,14 @@ fun CoverCropDialog(
     )
 }
 
+/**
+ * Renders the exact framed region shown in the square Compose preview into an [outputSize] ×
+ * [outputSize] `ARGB_8888` bitmap.
+ *
+ * Reproduces the preview's `ContentScale.Crop` + `graphicsLayer(scale, translation)` transform in
+ * output pixel coordinates by scaling the viewport-space transform uniformly by `outputSize / viewportWidth`.
+ * Any area panned beyond the source image bounds is filled with solid black.
+ */
 private fun renderCroppedSquare(
     bitmap: Bitmap,
     viewportWidth: Int,
@@ -249,11 +273,16 @@ private fun renderCroppedSquare(
     val bw = bitmap.width.toFloat()
     val bh = bitmap.height.toFloat()
 
-    // Base ContentScale.Crop scale inside the square viewport
+    // Base ContentScale.Crop scale fills the square viewport; totalScale adds user zoom,
+    // and outputRatio maps viewport pixels onto the target output bitmap dimensions.
     val baseScale = maxOf(vw / bw, vh / bh)
     val totalScale = baseScale * zoom
     val outputRatio = outputSize.toFloat() / vw
 
+    // Transform order:
+    // 1. Center source bitmap on the origin so scaling pivots around its center (matching graphicsLayer).
+    // 2. Scale from source pixels -> viewport pixels -> output bitmap pixels.
+    // 3. Move to output center and apply user pan scaled from viewport space to output space.
     val matrix = Matrix().apply {
         postTranslate(-bw / 2f, -bh / 2f)
         postScale(totalScale * outputRatio, totalScale * outputRatio)

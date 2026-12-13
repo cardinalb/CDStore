@@ -72,6 +72,12 @@ import com.cdstore.app.ui.components.AlbumCoverImage
 import com.cdstore.app.ui.edit.AddEditCdViewModel
 import com.cdstore.app.ui.stats.RandomPickMode
 
+// --- Multi-Select Bulk Action Dialogs ---
+
+/**
+ * Dialog for assigning (or clearing) the shelf/location on all currently multi-selected CDs.
+ * Submitting a blank field is intentionally allowed so users can clear shelf assignments in bulk.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BulkLocationDialog(
@@ -114,6 +120,11 @@ internal fun BulkLocationDialog(
     )
 }
 
+/**
+ * Dialog for appending a single tag to all currently multi-selected CDs.
+ * Combines existing library tags with [AddEditCdViewModel.PRESET_TAGS] (case-insensitively deduplicated)
+ * into quick-pick suggestion chips.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BulkTagDialog(
@@ -160,6 +171,10 @@ internal fun BulkTagDialog(
     )
 }
 
+/**
+ * Combined batch dialog for updating either disc condition grade or digital rip status/format
+ * across multi-selected CDs. Each section applies immediately via its own callback.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BulkConditionRipDialog(
@@ -225,6 +240,10 @@ internal fun BulkConditionRipDialog(
     )
 }
 
+/**
+ * Confirmation dialog preceding a multi-select delete. Actual deletion is staged in the repository's
+ * undo buffer so the user can restore the deleted CDs from the snackbar.
+ */
 @Composable
 internal fun BulkDeleteConfirmDialog(
     selectedCount: Int,
@@ -247,6 +266,13 @@ internal fun BulkDeleteConfirmDialog(
     )
 }
 
+// --- Random CD Picker Dialog ---
+
+/**
+ * "Spin a Random CD" dialog allowing the user to pick an owned CD according to a [RandomPickMode]
+ * (e.g., Any, Unplayed/Least Played, Not Played 6+ Months, 4★+ Favorites, or On Shelf),
+ * re-spin, log a play, or jump straight to its detail screen.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RandomCdDialog(
@@ -359,6 +385,13 @@ internal fun RandomCdDialog(
     )
 }
 
+// --- Filter & Sort Bottom Sheet ---
+
+/**
+ * Full-height modal bottom sheet hosting collection sort options, display/quick filter toggles,
+ * list grouping modes, minimum star rating, condition grade, tag, shelf location, and genre filters,
+ * plus shortcuts to Library Health Audit and Settings.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun FilterAndSortBottomSheet(
@@ -616,6 +649,11 @@ internal fun FilterAndSortBottomSheet(
     }
 }
 
+// --- Grouped List Header & A-Z Fast Scroller ---
+
+/**
+ * Collapsible section header banner rendered above each group in grouped list and grid layouts.
+ */
 @Composable
 internal fun GroupSectionHeader(
     title: String,
@@ -660,6 +698,14 @@ internal fun GroupSectionHeader(
     }
 }
 
+/**
+ * Vertical A–Z / `#` fast-scroll index rail docked to the trailing edge of alphabetically sorted
+ * or artist-grouped lists. Supports both single taps and continuous vertical dragging with a
+ * floating letter indicator bubble.
+ *
+ * @param availableLetters Distinct ordered bucket characters present in the current list.
+ * @param onSelectLetter Invoked whenever the user taps or drags onto a new bucket character.
+ */
 @Composable
 internal fun AlphabetFastScroller(
     availableLetters: List<Char>,
@@ -667,9 +713,12 @@ internal fun AlphabetFastScroller(
     modifier: Modifier = Modifier
 ) {
     if (availableLetters.isEmpty()) return
+    // Initialize to 1px (updated via onSizeChanged) to avoid division-by-zero before first measure.
     var railHeightPx by remember { mutableStateOf(1) }
     var activeLetter by remember { mutableStateOf<Char?>(null) }
 
+    // Maps vertical touch coordinate along the rail to the corresponding letter bucket;
+    // clamping at 0.999f prevents exact bottom-edge touches from overflowing lastIndex.
     fun letterForY(y: Float): Char {
         val fraction = (y / railHeightPx.toFloat()).coerceIn(0f, 0.999f)
         val idx = (fraction * availableLetters.size).toInt().coerceIn(0, availableLetters.lastIndex)
@@ -718,6 +767,7 @@ internal fun AlphabetFastScroller(
                     ) { change, _ ->
                         change.consume()
                         val ch = letterForY(change.position.y)
+                        // Only trigger a scroll jump when crossing into a different letter bucket.
                         if (activeLetter != ch) {
                             activeLetter = ch
                             onSelectLetter(ch)
@@ -741,6 +791,11 @@ internal fun AlphabetFastScroller(
     }
 }
 
+/**
+ * Computes the A–Z fast-scroller bucket for [raw] after stripping leading English articles
+ * ("The ", "A ", "An ") so index buckets match [CollectionFilterEngine] alphabetical sorting.
+ * Non-ASCII-letter prefixes (digits, punctuation, blank strings) group under `'#'`.
+ */
 internal fun indexLetterFor(raw: String): Char {
     val key = CollectionFilterEngine.sortKeyIgnoringArticles(raw)
     val first = key.firstOrNull()?.uppercaseChar() ?: return '#'

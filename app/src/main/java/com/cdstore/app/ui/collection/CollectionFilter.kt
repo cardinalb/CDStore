@@ -8,6 +8,10 @@ import com.cdstore.app.data.local.CdEntity
 import com.cdstore.app.data.local.CdSummary
 import com.cdstore.app.data.local.CdWithTracks
 
+/**
+ * Supported sort orders for the collection list and grid.
+ * Enum names are persisted in [com.cdstore.app.data.local.AppPreferences].
+ */
 enum class SortOption(val label: String) {
     DATE_ADDED_DESC("Recently Added"),
     DATE_ADDED_ASC("Oldest Added"),
@@ -21,11 +25,16 @@ enum class SortOption(val label: String) {
     PLAYS_DESC("Most Played");
 
     companion object {
+        /** Restores a persisted enum name, falling back to [DATE_ADDED_DESC] if unrecognized. */
         fun fromName(name: String?): SortOption =
             entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: DATE_ADDED_DESC
     }
 }
 
+/**
+ * Optional collapsible section grouping applied on top of filtered/sorted collection items.
+ * Enum names are persisted in [com.cdstore.app.data.local.AppPreferences].
+ */
 enum class GroupMode(val label: String) {
     NONE("No Grouping"),
     ARTIST("Group by Artist"),
@@ -33,17 +42,28 @@ enum class GroupMode(val label: String) {
     DECADE("Group by Decade");
 
     companion object {
+        /** Restores a persisted enum name, falling back to [NONE] if unrecognized. */
         fun fromName(name: String?): GroupMode =
             entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NONE
     }
 }
 
+/**
+ * A grouped section of [CdSummary] items displayed under a collapsible header.
+ *
+ * @property key Stable prefixed key (e.g. `"artist:beatles"`, `"decade:1990"`) used for Lazy list
+ * keys and persisted collapse state.
+ */
 data class CdGroupSection(
     val key: String,
     val title: String,
     val items: List<CdSummary>
 )
 
+/**
+ * Complete query, facet filter, sort, and grouping configuration for the collection screen.
+ * Mutual exclusion between [unrippedOnly] and [rippedOnly] is enforced by [CollectionViewModel].
+ */
 data class CollectionFilterState(
     val query: String = "",
     val showWishlist: Boolean = false,
@@ -60,6 +80,10 @@ data class CollectionFilterState(
     val sortOption: SortOption = SortOption.DATE_ADDED_DESC,
     val groupMode: GroupMode = GroupMode.NONE
 ) {
+    /**
+     * Count of active narrowing filters (plus non-default [groupMode]) shown on the filter toolbar badge.
+     * Intentionally excludes [query], [showWishlist], and [sortOption].
+     */
     val activeFilterCount: Int
         get() {
             var count = 0
@@ -78,6 +102,11 @@ data class CollectionFilterState(
         }
 }
 
+/**
+ * Pure, stateless engine for filtering, sorting, and grouping collection records off the main thread.
+ * Supports both full [CdWithTracks] graphs and lightweight [CdSummary] projections paired with
+ * precomputed SQLite FTS4 track-title hits.
+ */
 object CollectionFilterEngine {
 
     private val LEADING_ARTICLE_REGEX = Regex("^(?:the|a|an)\\s+", RegexOption.IGNORE_CASE)
@@ -85,6 +114,7 @@ object CollectionFilterEngine {
     /**
      * Strips leading English articles ("The ", "A ", "An ") when followed by non-blank text
      * so "The Beatles" sorts and indexes under B rather than piling under T.
+     * Falls back to the trimmed original if the entire value is just an article (e.g. band name "The").
      */
     fun sortKeyIgnoringArticles(raw: String): String {
         val trimmed = raw.trim()
@@ -93,6 +123,8 @@ object CollectionFilterEngine {
         return stripped.ifEmpty { trimmed }
     }
 
+    // Reusable entity comparators. Nullable numeric fields (releaseYear, purchasePrice) use
+    // opposite-extreme sentinels so missing values always sink to the bottom in both asc and desc sorts.
     private val CD_DATE_ADDED_DESC = compareByDescending<CdEntity> { it.addedAtEpochMs }
     private val CD_DATE_ADDED_ASC = compareBy<CdEntity> { it.addedAtEpochMs }
     private val CD_ARTIST_ASC = compareBy<CdEntity, String>(String.CASE_INSENSITIVE_ORDER) {
@@ -117,6 +149,10 @@ object CollectionFilterEngine {
     private val CD_PLAYS_DESC = compareByDescending<CdEntity> { it.playCount }
         .thenByDescending { it.lastPlayedEpochMs ?: 0L }
 
+    /**
+     * Filters and sorts full [CdWithTracks] items completely in memory, scanning embedded track titles
+     * directly when [CollectionFilterState.query] is non-blank.
+     */
     fun apply(items: List<CdWithTracks>, filter: CollectionFilterState): List<CdWithTracks> {
         val needle = filter.query.trim()
         val filtered = items.filter { item ->
@@ -129,6 +165,12 @@ object CollectionFilterEngine {
         return filtered.sortedWith { a, b -> cdComparator.compare(a.cd, b.cd) }
     }
 
+    /**
+     * Filters and sorts lightweight [CdSummary] rows without loading full track tables into memory.
+     *
+     * @param matchingTrackCdIds CD IDs whose tracks matched [CollectionFilterState.query] via SQLite FTS4
+     * (or its fallback scan), unioned with direct CD metadata substring matches.
+     */
     fun applySummaries(
         items: List<CdSummary>,
         filter: CollectionFilterState,
@@ -145,6 +187,7 @@ object CollectionFilterEngine {
         return filtered.sortedWith { a, b -> cdComparator.compare(a.cd, b.cd) }
     }
 
+    /** Evaluates all non-query structured facets (tab, status flags, drill-downs, condition, rating). */
     private fun matchesBaseFilters(cd: CdEntity, filter: CollectionFilterState): Boolean {
         if (cd.isWishlist != filter.showWishlist) return false
         if (filter.loanedOutOnly && !cd.isLoanedOut) return false
@@ -177,6 +220,10 @@ object CollectionFilterEngine {
         return true
     }
 
+    /**
+     * Allocation-free case-insensitive exact match against a comma-separated field (genres or tags).
+     * Avoids allocating intermediate lists/substrings via `String.split` during hot filter passes.
+     */
     private fun hasMatchingCsvToken(rawCsv: String, target: String): Boolean {
         val cleanTarget = target.trim()
         if (rawCsv.isBlank() || cleanTarget.isEmpty()) return false
@@ -198,6 +245,7 @@ object CollectionFilterEngine {
         return false
     }
 
+    /** Case-insensitive substring search across all user-facing CD metadata and pressing fields. */
     private fun matchesCdText(cd: CdEntity, needle: String): Boolean {
         return cd.title.contains(needle, ignoreCase = true) ||
             cd.artist.contains(needle, ignoreCase = true) ||
@@ -217,6 +265,15 @@ object CollectionFilterEngine {
             cd.releaseYear?.toString()?.contains(needle) == true
     }
 
+    /**
+     * Partitions already-filtered and sorted [items] into ordered [CdGroupSection] buckets while
+     * preserving item sort order within each section.
+     *
+     * - [GroupMode.ARTIST]: merges artist names case-insensitively (using first-seen casing as title)
+     *   and orders sections alphabetically ignoring leading articles ("The", "A", "An").
+     * - [GroupMode.LOCATION]: merges shelf names case-insensitively and pins `"No Shelf Assigned"` last.
+     * - [GroupMode.DECADE]: buckets by `(releaseYear / 10) * 10` ascending and pins `"Unknown Year"` last.
+     */
     fun groupSummaries(items: List<CdSummary>, groupMode: GroupMode): List<CdGroupSection> {
         if (groupMode == GroupMode.NONE || items.isEmpty()) return emptyList()
         return when (groupMode) {
@@ -237,11 +294,13 @@ object CollectionFilterEngine {
                     CdGroupSection(key = "loc:${label.lowercase()}", title = label, items = group)
                 }
                 .sortedWith(
+                    // Booleans sort false before true, placing unassigned CDs at the bottom.
                     compareBy<CdGroupSection> { it.title == "No Shelf Assigned" }
                         .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
                 )
             GroupMode.DECADE -> items
                 .groupBy { summary ->
+                    // Int.MAX_VALUE sentinel sorts missing release years after all known decades.
                     summary.cd.releaseYear?.let { (it / 10) * 10 } ?: Int.MAX_VALUE
                 }
                 .entries

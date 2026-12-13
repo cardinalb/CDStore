@@ -8,6 +8,7 @@ import kotlinx.serialization.Serializable
 
 // --- Raw MusicBrainz ws/2 JSON DTOs ---
 
+/** Top-level response envelope from `GET /ws/2/release?query=...`. */
 @Serializable
 data class MbReleaseSearchResponse(
     val count: Int = 0,
@@ -15,6 +16,11 @@ data class MbReleaseSearchResponse(
     val releases: List<MbReleaseSearchItem> = emptyList()
 )
 
+/**
+ * Single release summary returned by a MusicBrainz Lucene search.
+ * [score] is the Lucene relevance score (0–100); [media] contains format/count
+ * summaries only (individual tracks require a release detail request).
+ */
 @Serializable
 data class MbReleaseSearchItem(
     val id: String,
@@ -35,6 +41,10 @@ data class MbReleaseSearchItem(
     val media: List<MbMediaSummary> = emptyList()
 )
 
+/**
+ * Full release payload from `GET /ws/2/release/{mbid}` with `inc=artists+recordings+labels+release-groups+genres`.
+ * Includes per-disc tracklists, community genres, and Cover Art Archive presence flags.
+ */
 @Serializable
 data class MbReleaseDetail(
     val id: String,
@@ -55,6 +65,10 @@ data class MbReleaseDetail(
     val coverArtArchive: MbCoverArtArchive? = null
 )
 
+/**
+ * One credited artist entry plus its trailing [joinphrase] (e.g. `" & "`, `" feat. "`),
+ * concatenated in order to reproduce the sleeve's exact artist credit string.
+ */
 @Serializable
 data class MbArtistCredit(
     val name: String? = null,
@@ -62,6 +76,7 @@ data class MbArtistCredit(
     val artist: MbArtist? = null
 )
 
+/** Canonical MusicBrainz artist reference nested inside [MbArtistCredit]. */
 @Serializable
 data class MbArtist(
     val id: String = "",
@@ -70,6 +85,10 @@ data class MbArtist(
     val sortName: String? = null
 )
 
+/**
+ * Logical album grouping across pressings/editions; supplies fallback genres and
+ * Cover Art Archive fallback artwork when a specific pressing lacks its own cover.
+ */
 @Serializable
 data class MbReleaseGroup(
     val id: String = "",
@@ -79,6 +98,7 @@ data class MbReleaseGroup(
     val genres: List<MbGenre> = emptyList()
 )
 
+/** Record label and catalog number pair associated with a release pressing. */
 @Serializable
 data class MbLabelInfo(
     @SerialName("catalog-number")
@@ -86,12 +106,14 @@ data class MbLabelInfo(
     val label: MbLabel? = null
 )
 
+/** Record label entity nested inside [MbLabelInfo]. */
 @Serializable
 data class MbLabel(
     val id: String = "",
     val name: String = ""
 )
 
+/** Lightweight per-disc summary returned in search results (no tracklist). */
 @Serializable
 data class MbMediaSummary(
     val format: String? = null,
@@ -101,6 +123,7 @@ data class MbMediaSummary(
     val trackCount: Int? = null
 )
 
+/** Detailed per-disc entry in [MbReleaseDetail]; [position] is the 1-based disc number. */
 @Serializable
 data class MbMediaDetail(
     val position: Int = 1,
@@ -111,6 +134,11 @@ data class MbMediaDetail(
     val tracks: List<MbTrack> = emptyList()
 )
 
+/**
+ * Single track on a medium. [position] is the 1-based numeric sequence, [number] is
+ * the printed label (which may be alphanumeric such as `"A1"`), and [length] is in
+ * milliseconds (falling back to [MbRecording.length] when omitted).
+ */
 @Serializable
 data class MbTrack(
     val id: String = "",
@@ -121,6 +149,7 @@ data class MbTrack(
     val recording: MbRecording? = null
 )
 
+/** Underlying studio/live recording referenced by [MbTrack]; used as fallback for title and duration. */
 @Serializable
 data class MbRecording(
     val id: String = "",
@@ -128,6 +157,7 @@ data class MbRecording(
     val length: Long? = null
 )
 
+/** Community-tagged genre entry; [count] represents vote weight used to pick top genres. */
 @Serializable
 data class MbGenre(
     val id: String = "",
@@ -135,6 +165,7 @@ data class MbGenre(
     val count: Int = 0
 )
 
+/** Presence flags reported by MusicBrainz for Cover Art Archive images on this release. */
 @Serializable
 data class MbCoverArtArchive(
     val artwork: Boolean = false,
@@ -145,11 +176,18 @@ data class MbCoverArtArchive(
 
 // --- Domain models returned to UI & Repository ---
 
+/** Remote metadata provider that supplied a search result. */
 enum class LookupSource {
     MUSICBRAINZ,
     DISCOGS
 }
 
+/**
+ * Provider-agnostic release candidate displayed in lookup search results.
+ *
+ * Shared between MusicBrainz and Discogs: Discogs candidates populate [discogsReleaseId]
+ * and assign a synthetic `"discogs:<id>"` key to [mbid] so list diffing works uniformly.
+ */
 data class ReleaseSearchCandidate(
     val mbid: String,
     val releaseGroupId: String?,
@@ -171,6 +209,11 @@ data class ReleaseSearchCandidate(
     val discogsReleaseId: Long? = null
 )
 
+/**
+ * Normalized, serializable track entry used in lookup previews, manual editing,
+ * and persistence. [durationMs] is in milliseconds; [trackNumberDisplay] preserves
+ * printed numbering (e.g. `"1-01"` or `"A1"`).
+ */
 @Serializable
 data class TrackDraft(
     val discNumber: Int = 1,
@@ -180,6 +223,13 @@ data class TrackDraft(
     val durationMs: Long? = null
 )
 
+/**
+ * Normalized release details returned by [MusicBrainzClient.getReleaseDetails] or
+ * [DiscogsClient.getReleaseDetails] to populate the add/edit CD flow.
+ *
+ * [primaryCoverArtUrl] holds release-specific artwork when available; [fallbackCoverArtUrl]
+ * holds a release-group fallback URL that may require verification before display.
+ */
 @Serializable
 data class CdLookupDetails(
     val musicBrainzReleaseId: String? = null,

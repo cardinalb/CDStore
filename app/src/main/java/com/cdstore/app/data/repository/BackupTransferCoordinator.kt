@@ -35,6 +35,16 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Orchestrates collection export, import, backup packaging (JSON, CSV, PDF, ZIP), Google Drive
+ * cloud sync, and bounded-concurrency album cover pre-caching.
+ *
+ * Depends on [MediaStoreGateway] and [PreferencesGateway] rather than concrete Android classes so
+ * backup/restore logic (including duplicate matching and smart merging) is testable on the JVM.
+ *
+ * @property onLibraryMutated Callback invoked whenever an import inserts or updates at least one CD
+ * (used by the app container to refresh home-screen widgets and backup state).
+ */
 class BackupTransferCoordinator(
     private val cdDao: CdDao,
     private val mediaStore: MediaStoreGateway,
@@ -42,6 +52,12 @@ class BackupTransferCoordinator(
     private val preferences: PreferencesGateway,
     private val onLibraryMutated: () -> Unit
 ) {
+    // --- JSON & CSV Export / Import ---
+
+    /**
+     * Serializes the entire library—including tracks, photo metadata, play history, and portfolio
+     * snapshots—into a versioned JSON backup envelope.
+     */
     suspend fun exportJson(): String = withContext(Dispatchers.IO) {
         val all = cdDao.getAllWithTracks()
         val historyByCdId = cdDao.getAllPlayHistory().groupBy { it.cdId }
@@ -53,27 +69,38 @@ class BackupTransferCoordinator(
         )
     }
 
+    /** Serializes all CDs and flattened track listings into a spreadsheet-friendly CSV document. */
     suspend fun exportCsv(): String = withContext(Dispatchers.IO) {
         val all = cdDao.getAllWithTracks()
         CollectionBackupManager.exportToCsv(all)
     }
 
+    /** Convenience overload mapping [skipDuplicates] to [RestoreMode.SKIP_DUPLICATES] or [RestoreMode.IMPORT_ALL]. */
     suspend fun importJson(content: String, skipDuplicates: Boolean): ImportResult =
         importJson(content, if (skipDuplicates) RestoreMode.SKIP_DUPLICATES else RestoreMode.IMPORT_ALL)
 
+    /** Parses a JSON backup string and ingests it using [restoreMode]. */
     suspend fun importJson(content: String, restoreMode: RestoreMode): ImportResult {
         val parsed = CollectionBackupManager.parseJson(content)
         return importParsedBackup(parsed, restoreMode)
     }
 
+    /** Convenience overload mapping [skipDuplicates] to [RestoreMode.SKIP_DUPLICATES] or [RestoreMode.IMPORT_ALL]. */
     suspend fun importCsv(content: String, skipDuplicates: Boolean): ImportResult =
         importCsv(content, if (skipDuplicates) RestoreMode.SKIP_DUPLICATES else RestoreMode.IMPORT_ALL)
 
+    /** Parses a CSV catalog export and ingests it using [restoreMode]. */
     suspend fun importCsv(content: String, restoreMode: RestoreMode): ImportResult {
         val parsed = CollectionBackupManager.parseCsv(content)
         return importParsedBackup(parsed, restoreMode)
     }
 
+    // --- Cover Art Pre-Caching ---
+
+    /**
+     * Ensures every CD with a remote `coverArtUrl` has its cover cached locally on disk before
+     * exporting (ZIP, Google Drive), re-querying Room only if at least one cover was newly cached.
+     */
     suspend fun ensureAllCoverArtCached(
         onProgress: (DriveSyncProgress) -> Unit = {}
     ): List<CdWithTracks> = withContext(Dispatchers.IO) {
@@ -82,6 +109,10 @@ class BackupTransferCoordinator(
         if (updatedCount > 0) cdDao.getAllWithTracks() else all
     }
 
+    /**
+     * Lightweight variant of [ensureAllCoverArtCached] that skips loading track and photo relations
+     * when callers (such as PDF catalog export) only need [CdEntity] rows.
+     */
     private suspend fun ensureAllCoverArtCachedCdsOnly(
         onProgress: (DriveSyncProgress) -> Unit = {}
     ): List<CdEntity> = withContext(Dispatchers.IO) {
@@ -90,6 +121,13 @@ class BackupTransferCoordinator(
         if (updatedCount > 0) cdDao.getAllCdsOnly() else all
     }
 
+    /**
+     * Downloads local cover art for any CD in [cds] that has a remote URL but no valid cover file
+     * on disk, bounding parallel HTTP downloads with a [Semaphore] of [COVER_DOWNLOAD_CONCURRENCY]
+     * permits and persisting all new file names in a single batched DAO update.
+     *
+     * @return Number of CDs whose `localCoverFileName` was updated.
+     */
     suspend fun downloadMissingCovers(
         cds: List<CdEntity>,
         onProgress: (DriveSyncProgress) -> Unit
@@ -98,12 +136,14 @@ class BackupTransferCoordinator(
         val missingCovers = cds.filter { cd ->
             !cd.coverArtUrl.isNullOrBlank() &&
                 (cd.localCoverFileName.isNullOrBlank() ||
+                    // Re-download if the DB points to a file that was purged or never synced to disk.
                     FileMediaStorage.sanitizeFileName(cd.localCoverFileName) !in existingCoverFiles)
         }
         if (missingCovers.isEmpty()) return 0
 
         val total = missingCovers.size
         val completed = AtomicInteger(0)
+        // Bound concurrent network/disk writes so large libraries don't exhaust sockets or trigger art-host throttling.
         val semaphore = Semaphore(COVER_DOWNLOAD_CONCURRENCY)
         val updates = coroutineScope {
             missingCovers.map { cd ->
@@ -130,6 +170,9 @@ class BackupTransferCoordinator(
         return updates.size
     }
 
+    // --- Printable PDF & Full ZIP Archive Export / Import ---
+
+    /** Pre-caches missing cover art and writes a printable PDF catalog directly to [outputStream]. */
     suspend fun exportCatalogPdfToStream(
         outputStream: OutputStream,
         onProgress: (DriveSyncProgress) -> Unit = {}
@@ -144,6 +187,10 @@ class BackupTransferCoordinator(
         )
     }
 
+    /**
+     * Generates a printable PDF catalog into a temporary export file and returns its shareable
+     * `FileProvider` [Uri] paired with the exported CD count.
+     */
     suspend fun createShareablePdfReport(
         fileName: String,
         onProgress: (DriveSyncProgress) -> Unit = {}
@@ -162,6 +209,10 @@ class BackupTransferCoordinator(
         uri to count
     }
 
+    /**
+     * Pre-caches missing cover art and packages all library data (JSON, play history, portfolio
+     * snapshots) together with cover/photo image files into a ZIP archive written to [outputStream].
+     */
     suspend fun exportFullZipToStream(
         outputStream: OutputStream,
         onProgress: (DriveSyncProgress) -> Unit = {}
@@ -179,6 +230,10 @@ class BackupTransferCoordinator(
         )
     }
 
+    /**
+     * Builds a full data+media ZIP archive in temporary storage and returns its shareable [Uri]
+     * and [ZipExportSummary].
+     */
     suspend fun createShareableZipBackup(
         fileName: String,
         onProgress: (DriveSyncProgress) -> Unit = {}
@@ -200,6 +255,7 @@ class BackupTransferCoordinator(
         uri to summary
     }
 
+    /** Convenience overload mapping [skipDuplicates] to [RestoreMode.SKIP_DUPLICATES] or [RestoreMode.IMPORT_ALL]. */
     suspend fun importFullZipFromStream(
         inputStream: InputStream,
         skipDuplicates: Boolean
@@ -208,6 +264,10 @@ class BackupTransferCoordinator(
         restoreMode = if (skipDuplicates) RestoreMode.SKIP_DUPLICATES else RestoreMode.IMPORT_ALL
     )
 
+    /**
+     * Extracts cover/photo assets from a ZIP backup stream into [mediaStore] first, then ingests
+     * the parsed JSON catalog according to [restoreMode] so disk validation sees the restored media.
+     */
     suspend fun importFullZipFromStream(
         inputStream: InputStream,
         restoreMode: RestoreMode
@@ -220,6 +280,15 @@ class BackupTransferCoordinator(
         )
     }
 
+    // --- Google Drive Cloud Sync ---
+
+    /**
+     * Pre-caches missing cover art and uploads the full catalog, play history, portfolio snapshots,
+     * and local media files to the user's Google Drive app folder.
+     *
+     * @param allowOverwriteWithEmpty Safety guard: when `false`, [GoogleDriveSyncClient] refuses to
+     * overwrite a non-empty cloud backup with an empty local library (prevents accidental wipe on a fresh install).
+     */
     suspend fun uploadAllToGoogleDrive(
         accessToken: String,
         allowOverwriteWithEmpty: Boolean = false,
@@ -239,6 +308,7 @@ class BackupTransferCoordinator(
         )
     }
 
+    /** Convenience overload mapping [skipDuplicates] to [RestoreMode.SKIP_DUPLICATES] or [RestoreMode.IMPORT_ALL]. */
     suspend fun restoreFromGoogleDrive(
         accessToken: String,
         skipDuplicates: Boolean,
@@ -249,6 +319,10 @@ class BackupTransferCoordinator(
         onProgress = onProgress
     )
 
+    /**
+     * Downloads the cloud backup payload and missing image files from Google Drive into [mediaStore],
+     * then ingests the parsed catalog according to [restoreMode].
+     */
     suspend fun restoreFromGoogleDrive(
         accessToken: String,
         restoreMode: RestoreMode,
@@ -266,6 +340,9 @@ class BackupTransferCoordinator(
         )
     }
 
+    // --- Parsed Backup Ingestion & Smart Merge ---
+
+    /** Convenience overload mapping [skipDuplicates] to [RestoreMode.SKIP_DUPLICATES] or [RestoreMode.IMPORT_ALL]. */
     suspend fun importParsedBackup(
         parsed: ParsedBackupResult,
         skipDuplicates: Boolean,
@@ -276,6 +353,21 @@ class BackupTransferCoordinator(
         restoredImagesCount = restoredImagesCount
     )
 
+    /**
+     * Core ingestion pipeline shared by JSON, CSV, ZIP, Google Drive, and Discogs account imports.
+     *
+     * Supports three [RestoreMode] behaviors:
+     * - [RestoreMode.IMPORT_ALL]: skips duplicate detection and inserts every row as a new CD
+     *   (useful for clean restores or intentionally importing multiple copies).
+     * - [RestoreMode.SKIP_DUPLICATES]: loads lightweight dedup keys (`getAllDedupKeys`) and skips
+     *   any incoming item matching an existing CD.
+     * - [RestoreMode.MERGE_EXISTING]: loads full CD graphs and play-history timestamps; matching CDs
+     *   are updated in place via [mergeIncomingIntoExisting] and receive only deduplicated new play
+     *   events, while non-matching CDs are batch-inserted.
+     *
+     * Also validates image file names against on-disk storage, sanitizes remote URLs to HTTPS,
+     * deduplicates portfolio snapshots by timestamp, and triggers [onLibraryMutated] on changes.
+     */
     suspend fun importParsedBackup(
         parsed: ParsedBackupResult,
         restoreMode: RestoreMode,
@@ -301,6 +393,7 @@ class BackupTransferCoordinator(
 
         if (checkExisting) {
             if (restoreMode == RestoreMode.MERGE_EXISTING) {
+                // MERGE_EXISTING needs full CD/track/photo graphs and play timestamps to compute non-destructive merges.
                 cdDao.getAllWithTracks().forEach { full ->
                     val cd = full.cd
                     existingFullById[cd.id] = full
@@ -317,6 +410,7 @@ class BackupTransferCoordinator(
                     existingHistoryTimestampsByCd.getOrPut(event.cdId) { HashSet() }.add(event.playedAtEpochMs)
                 }
             } else {
+                // SKIP_DUPLICATES only needs key columns; sentinel -1L marks presence without loading full relations.
                 cdDao.getAllDedupKeys().forEach { key ->
                     key.musicBrainzReleaseId?.takeIf(String::isNotBlank)?.let { existingByMbid.putIfAbsent(it, -1L) }
                     key.discogsReleaseId?.takeIf { it > 0L }?.let { existingByDiscogsId.putIfAbsent(it, -1L) }
@@ -333,6 +427,7 @@ class BackupTransferCoordinator(
         val existingCoverFiles = mediaStore.listFileNames(MediaCategory.COVER)
         val existingPhotoFiles = mediaStore.listFileNames(MediaCategory.PHOTO)
         val toInsert = ArrayList<CdWithTracks>(items.size)
+        // Re-indexes play history from parsed item positions to compacted `toInsert` positions.
         val remappedHistory = LinkedHashMap<Int, List<PlayHistoryEntity>>()
         var skippedDuplicates = 0
         var updatedExisting = 0
@@ -345,6 +440,7 @@ class BackupTransferCoordinator(
             val discogsId = cd.discogsReleaseId?.takeIf { it > 0L }
             val titleArtistKey = cd.title.trim().lowercase() to cd.artist.trim().lowercase()
 
+            // Drop dangling image references (e.g., JSON-only backups or failed downloads) and sanitize names against traversal.
             val validLocalCover = cd.localCoverFileName?.takeIf {
                 it.isNotBlank() && FileMediaStorage.sanitizeFileName(it) in existingCoverFiles
             }
@@ -354,6 +450,9 @@ class BackupTransferCoordinator(
 
             if (checkExisting) {
                 val hasDistinctReleaseId = mbid != null || discogsId != null
+                // Duplicate match precedence: MBID -> Discogs ID -> normalized barcode -> (title, artist).
+                // The title+artist fallback is disabled when an explicit release ID is present so different
+                // pressings/reissues of the same album are not falsely merged.
                 val matchedExistingId: Long? = when {
                     mbid != null && mbid in existingByMbid -> existingByMbid[mbid]
                     discogsId != null && discogsId in existingByDiscogsId -> existingByDiscogsId[discogsId]
@@ -408,6 +507,7 @@ class BackupTransferCoordinator(
                     return@forEachIndexed
                 }
 
+                // Register newly accepted keys with sentinel -1L so duplicate rows within the same backup file are skipped.
                 if (mbid != null) existingByMbid[mbid] = -1L
                 if (discogsId != null) existingByDiscogsId[discogsId] = -1L
                 if (normalizedBarcode.isNotEmpty()) existingByBarcode[normalizedBarcode] = -1L
@@ -435,6 +535,7 @@ class BackupTransferCoordinator(
         }
 
         if (parsed.portfolioSnapshots.isNotEmpty()) {
+            // Deduplicate portfolio history by exact recording timestamp against both DB and incoming payload.
             val existingTimes = cdDao.getAllPortfolioSnapshots()
                 .mapTo(HashSet()) { it.recordedAtEpochMs }
             val newSnapshots = parsed.portfolioSnapshots
@@ -458,6 +559,19 @@ class BackupTransferCoordinator(
         )
     }
 
+    /**
+     * Performs a non-destructive smart merge of an incoming backup entry into an [existing] CD
+     * during [RestoreMode.MERGE_EXISTING]:
+     * - Scalar metadata & collector fields preserve existing non-blank/specified values and backfill
+     *   missing fields from [incomingCd].
+     * - `estimatedValue` prefers [incomingCd] when present so synced valuations can refresh.
+     * - `isRipped` uses logical OR (ripped status is sticky); `isWishlist` uses logical AND
+     *   (owned in either source promotes the item to owned).
+     * - `playCount` takes `maxOf` (backups represent snapshots of the same CD rather than separate
+     *   copies) and `lastPlayedEpochMs` keeps the latest timestamp.
+     * - Tags and photos are unioned (case-insensitive for tags, by file name for photos); notes are
+     *   appended unless already contained; tracks are backfilled only when [existing] has none.
+     */
     private fun mergeIncomingIntoExisting(
         existing: CdWithTracks,
         incomingCd: CdEntity,
@@ -518,6 +632,7 @@ class BackupTransferCoordinator(
     }
 
     companion object {
+        /** Maximum number of simultaneous album-cover HTTP downloads in [downloadMissingCovers]. */
         private const val COVER_DOWNLOAD_CONCURRENCY = 4
     }
 }

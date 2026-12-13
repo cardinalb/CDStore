@@ -100,6 +100,13 @@ import com.cdstore.app.ui.components.DuplicateWarningCard
 import com.cdstore.app.ui.theme.LocalAppCurrency
 import com.cdstore.app.util.PriceUtils
 
+/**
+ * Multi-mode CD scanner screen supporting single barcode lookup, continuous Batch Shelf Scan
+ * (with review queue & undo), Offline Store Mode queueing, and Spine Catalog-Number OCR.
+ *
+ * Hosts [CameraBarcodeScanner] alongside mode-aware overlays, haptic/audio scan feedback,
+ * WorkManager offline sync scheduling, duplicate/wishlist resolution views, and review sheets.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ScanScreen(
@@ -132,6 +139,9 @@ fun ScanScreen(
     var showOfflineQueueSheet by remember { mutableStateOf(false) }
     var wishlistToMove by remember { mutableStateOf<CdEntity?>(null) }
 
+    // --- Lifecycle, Permissions & Feedback Effects ---
+
+    // Guard ToneGenerator creation because some headless/emulator audio configs reject stream init
     val toneGenerator = remember {
         try {
             ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
@@ -148,16 +158,19 @@ fun ScanScreen(
         }
     }
 
+    // Intercept system back on secondary steps (duplicate, multiple matches, error) to return to camera
     BackHandler(enabled = uiState.step !is ScanUiStep.Scanning) {
         viewModel.resumeScanning()
     }
 
+    // Ensure background WorkManager sync is scheduled whenever pending offline barcodes exist
     LaunchedEffect(pendingScans.size) {
         if (pendingScans.any { it.status == com.cdstore.app.data.local.PendingScanEntity.STATUS_PENDING }) {
             OfflineQueueSyncWorker.scheduleWhenConnected(context)
         }
     }
 
+    // Trigger distinct haptic + optional audio tones for each monotonically numbered feedback event
     LaunchedEffect(uiState.feedbackEvent?.id) {
         val event = uiState.feedbackEvent ?: return@LaunchedEffect
         when (event.kind) {
@@ -203,6 +216,7 @@ fun ScanScreen(
         }
     }
 
+    // Consume one-shot draft resolution before invoking navigation so config changes don't re-navigate
     LaunchedEffect(uiState.resolvedDraft) {
         val draft = uiState.resolvedDraft ?: return@LaunchedEffect
         val returnToScanner = uiState.returnToScannerAfterDraft
@@ -213,6 +227,8 @@ fun ScanScreen(
     val localCoverResolver: ((String) -> java.io.File?)? = remember(mediaStore) {
         mediaStore?.let { store -> { fileName -> store.resolveFile(MediaCategory.COVER, fileName) } }
     }
+
+    // --- Top App Bar & Main Step Router ---
 
     Scaffold(
         topBar = {
@@ -277,8 +293,10 @@ fun ScanScreen(
                 .padding(innerPadding)
         ) {
             when (val step = uiState.step) {
+                // --- Live Camera Viewfinder & Mode Overlays ---
                 is ScanUiStep.Scanning -> {
                     if (hasCameraPermission) {
+                        // Pause ML Kit frame processing while any modal sheet/dialog or batch lookup is active
                         val isCameraAnalysisActive = !showManualDialog &&
                             !showBatchDefaultsDialog &&
                             !showBatchQueueSheet &&
@@ -563,6 +581,7 @@ fun ScanScreen(
                     }
                 }
 
+                // --- Lookup, Duplicate & Wishlist Resolution Steps ---
                 is ScanUiStep.LookingUp -> {
                     Column(
                         modifier = Modifier
@@ -693,6 +712,7 @@ fun ScanScreen(
                     }
                 }
 
+                // --- Edition Selection, Not Found & Error Steps ---
                 is ScanUiStep.MultipleMatches -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -873,6 +893,8 @@ fun ScanScreen(
         }
     }
 
+    // --- Dialogs & Review / Offline Queue Sheets ---
+
     if (showManualDialog) {
         ManualCodeDialog(
             isCatalogMode = uiState.inputMode == ScannerInputMode.SPINE_OCR,
@@ -1033,11 +1055,13 @@ fun ScanScreen(
         }
     }
 
+    // Modal confirmation for promoting a wishlist match directly into the owned collection
     wishlistToMove?.let { wish ->
         var priceText by remember(wish.id) { mutableStateOf(PriceUtils.formatForInput(wish.purchasePrice)) }
         var locText by remember(wish.id) { mutableStateOf(wish.location) }
         var cond by remember(wish.id) {
             mutableStateOf(
+                // Default unspecified wishlist grades to VG+ so the user can confirm with one tap
                 if (wish.condition == CdCondition.UNSPECIFIED) CdCondition.VERY_GOOD_PLUS else wish.condition
             )
         }
@@ -1100,6 +1124,12 @@ fun ScanScreen(
     }
 }
 
+// --- Inline Quick-Check Banner ---
+
+/**
+ * Compact status card embedded inside the scanner's bottom overlay during Batch or Offline
+ * Queue scanning when a barcode matches an already-owned CD or wishlist item.
+ */
 @Composable
 private fun QuickCheckStatusBanner(
     match: QuickCheckMatch,

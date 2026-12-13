@@ -21,8 +21,22 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
+/**
+ * Sentinel error distinguishing missing/revoked OAuth user consent (which cannot be resolved from
+ * a background worker and should not trigger retries) from transient Play Services failures.
+ */
 private class DriveAuthNeedsUserActionException(message: String) : IllegalStateException(message)
 
+/**
+ * Periodic [CoroutineWorker] that silently backs up the local collection and newly added media to
+ * Google Drive on the schedule configured via [DriveAutoBackupScheduler].
+ *
+ * Key safety invariants:
+ * - Never launches interactive consent UI; if authorization requires user interaction, records an
+ *   actionable status message in preferences and returns [Result.success] to avoid pointless retry storms.
+ * - Always passes `allowOverwriteWithEmpty = false` so a wiped/fresh device never overwrites an
+ *   existing cloud backup with an empty library.
+ */
 class DriveAutoBackupWorker(
     appContext: Context,
     workerParams: WorkerParameters
@@ -35,6 +49,7 @@ class DriveAutoBackupWorker(
         val tokenResult = acquireSilentDriveToken(applicationContext)
         val token = tokenResult.getOrElse { err ->
             if (err is DriveAuthNeedsUserActionException) {
+                // Interactive consent cannot run in the background; wait until the user opens Backup & Drive.
                 prefs.recordAutoBackupResult(err.message ?: "Open Backup & Import once to authorize Drive sync")
                 return Result.success()
             }
@@ -59,6 +74,7 @@ class DriveAutoBackupWorker(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: EmptyBackupOverwriteException) {
+            // Treat as a clean skip rather than a failure so WorkManager does not repeatedly retry.
             prefs.recordAutoBackupResult("Skipped auto-backup: local library is empty while a Drive backup exists")
             Result.success()
         } catch (e: Exception) {
@@ -73,6 +89,11 @@ class DriveAutoBackupWorker(
         }
     }
 
+    /**
+     * Attempts a non-interactive Google Play Services Identity authorization for
+     * [GoogleDriveSyncClient.DRIVE_FILE_SCOPE]. Succeeds only when consent was previously granted
+     * and an access token is immediately available without a resolution `PendingIntent`.
+     */
     private suspend fun acquireSilentDriveToken(context: Context): kotlin.Result<String> =
         suspendCancellableCoroutine { cont ->
             val request = AuthorizationRequest.Builder()
@@ -101,10 +122,19 @@ class DriveAutoBackupWorker(
         }
 }
 
+/**
+ * Manages the unique periodic [WorkManager] schedule for [DriveAutoBackupWorker].
+ */
 object DriveAutoBackupScheduler {
 
     private const val UNIQUE_WORK_NAME = "cdstore_google_drive_auto_backup"
 
+    /**
+     * Applies or cancels the periodic Google Drive auto-backup job.
+     *
+     * Uses [ExistingPeriodicWorkPolicy.UPDATE] so changing cadence or the Wi-Fi-only toggle updates
+     * constraints and interval in place without losing schedule continuity.
+     */
     fun applySchedule(
         context: Context,
         frequency: AutoBackupFrequency,

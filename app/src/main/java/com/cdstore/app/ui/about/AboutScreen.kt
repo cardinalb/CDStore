@@ -70,6 +70,7 @@ import com.cdstore.app.util.AppInfo
 import com.cdstore.app.util.UrlSafety
 import kotlinx.coroutines.launch
 
+/** External catalog or artwork provider displayed with a clickable attribution link. */
 private data class DataSourceCredit(
     val name: String,
     val description: String,
@@ -115,6 +116,11 @@ private val CORE_LIBRARIES = listOf(
     "Kotlinx Serialization"
 )
 
+/**
+ * Displays CDStore's app identity, build/schema diagnostics (with one-tap clipboard copy for
+ * issue reports), feature summary, privacy & external catalog attributions, core library stack,
+ * and navigation to [OpenSourceLicensesScreen].
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AboutScreen(
@@ -126,6 +132,7 @@ fun AboutScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var copiedBuildInfo by remember { mutableStateOf(false) }
 
+    // Enforce HTTPS-only links and guard against devices without an installed browser.
     fun openSafeLink(rawUrl: String) {
         val safeUrl = UrlSafety.sanitizeHttpsUrl(rawUrl) ?: return
         try {
@@ -168,7 +175,7 @@ fun AboutScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // 1. Hero App Identity Card
+                // --- 1. Hero App Identity & Diagnostics Copy ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
@@ -219,6 +226,7 @@ fun AboutScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(2.dp))
+                        // Copy a compact diagnostics block (app version, schema versions, OS) for bug reports.
                         OutlinedButton(
                             onClick = {
                                 val clipboard = context.getSystemService(ClipboardManager::class.java)
@@ -244,7 +252,7 @@ fun AboutScreen(
                     }
                 }
 
-                // 2. Build & Technical Details
+                // --- 2. Version, Schema & OS Build Details ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -281,7 +289,7 @@ fun AboutScreen(
                     }
                 }
 
-                // 3. Highlights
+                // --- 3. Feature Highlights ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -320,7 +328,7 @@ fun AboutScreen(
                     }
                 }
 
-                // 4. Privacy & Data Sources
+                // --- 4. Privacy Summary & External Catalog Credits ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -394,7 +402,7 @@ fun AboutScreen(
                     }
                 }
 
-                // 5. Built With / Open Source Stack
+                // --- 5. Core Open-Source Stack ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -432,7 +440,7 @@ fun AboutScreen(
                     }
                 }
 
-                // 6. License & Third-Party Notices
+                // --- 6. License & Third-Party Legal Notices ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -485,6 +493,7 @@ fun AboutScreen(
     }
 }
 
+/** Two-column label/value row used in the Version & Build Details card. */
 @Composable
 private fun AboutDetailRow(
     label: String,

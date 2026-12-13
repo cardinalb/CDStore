@@ -120,6 +120,16 @@ import com.cdstore.app.util.AppInfo
 import com.cdstore.app.util.PriceUtils
 import kotlinx.coroutines.launch
 
+/**
+ * Primary home screen displaying the user's owned CD collection and wishlist.
+ *
+ * Features live debounced search (including FTS4 track-title matching), quick filter & grouping chips,
+ * standard/compact list and adaptive grid layouts, collapsible group headers, an A–Z fast scroller,
+ * contextual multi-select batch actions, an undo-delete snackbar, and the "Spin a Random CD" picker.
+ *
+ * @param triggerRandomPicker One-shot external trigger (e.g. from an app shortcut) to spin a random CD
+ * once initial library loading finishes; acknowledged via [onRandomPickerHandled].
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun CollectionScreen(
@@ -156,6 +166,7 @@ fun CollectionScreen(
     var showBulkTagDialog by remember { mutableStateOf(false) }
     var showBulkConditionRipDialog by remember { mutableStateOf(false) }
     var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    // Saved as List<String> via listSaver because Set<String> is not natively Bundle-saveable.
     var collapsedGroupKeys by rememberSaveable(
         stateSaver = listSaver(
             save = { it.toList() },
@@ -168,6 +179,9 @@ fun CollectionScreen(
     val scope = rememberCoroutineScope()
     val undoLabel = stringResource(R.string.action_undo)
 
+    // --- Screen Effects & Back Handling ---
+
+    // Intercept system back press to exit multi-select first, then dismiss/clear search before exiting.
     BackHandler(enabled = isSelectionMode || showSearchBar || searchQuery.isNotEmpty()) {
         when {
             isSelectionMode -> viewModel.clearSelection()
@@ -178,6 +192,8 @@ fun CollectionScreen(
         }
     }
 
+    // Present an undo snackbar whenever a single or bulk delete is staged in the repository.
+    // Dismissing without tapping Undo commits cleanup of any orphaned local media files.
     LaunchedEffect(pendingUndoDelete) {
         val snapshot = pendingUndoDelete ?: return@LaunchedEffect
         val result = snackbarHostState.showSnackbar(
@@ -193,6 +209,7 @@ fun CollectionScreen(
         }
     }
 
+    // Defer external random-picker triggers until Room finishes initial emission so ownedCount is accurate.
     LaunchedEffect(triggerRandomPicker, uiState.isLoading) {
         if (triggerRandomPicker && !uiState.isLoading) {
             onRandomPickerHandled()
@@ -206,6 +223,7 @@ fun CollectionScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
+            // --- Top App Bar (Contextual Multi-Select vs. Standard) ---
             if (isSelectionMode) {
                 TopAppBar(
                     title = { Text("${selectedIds.size} selected", fontWeight = FontWeight.Bold) },
@@ -375,6 +393,8 @@ fun CollectionScreen(
             }
         },
         floatingActionButton = {
+            // --- Floating Action Buttons (Scan, Catalog Search, Manual Add) ---
+            // Hide add FABs during multi-select so batch actions remain the primary focus.
             if (!isSelectionMode) {
                 Column(
                     horizontalAlignment = Alignment.End,
@@ -419,6 +439,7 @@ fun CollectionScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            // --- Tabs, Search Bar & Quick Filter Chips ---
             // Collection vs. Wishlist Tabs
             val selectedTabIndex = if (uiState.filter.showWishlist) 1 else 0
             PrimaryTabRow(selectedTabIndex = selectedTabIndex) {
@@ -555,6 +576,7 @@ fun CollectionScreen(
                 }
             }
 
+            // --- Collection Content (Loading, Empty, Grid View, or List View + A-Z Scroller) ---
             when {
                 uiState.isLoading -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -652,6 +674,8 @@ fun CollectionScreen(
                 }
                 else -> {
                     val isGrouped = uiState.filter.groupMode != GroupMode.NONE && uiState.groupedSections.isNotEmpty()
+                    // Only show the A-Z jump rail when there are enough items (>= 8) and the visible
+                    // ordering is alphabetical (grouped by artist, or flat sorted by artist/title).
                     val showAlphaRail = uiState.items.size >= 8 && (
                         uiState.filter.groupMode == GroupMode.ARTIST ||
                             (!isGrouped && (
@@ -660,6 +684,10 @@ fun CollectionScreen(
                                 ))
                         )
 
+                    // Maps each index bucket ('A'..'Z' or '#', article-stripped) to its exact flat
+                    // LazyColumn item index. In artist-grouped mode we must count each section header
+                    // plus its child rows only when expanded so scrollToItem lands accurately even
+                    // when earlier groups are collapsed.
                     val letterIndexMap = remember(
                         uiState.items,
                         uiState.groupedSections,
@@ -696,6 +724,7 @@ fun CollectionScreen(
                             state = listState,
                             contentPadding = PaddingValues(
                                 start = 16.dp,
+                                // Reserve trailing space for the 32dp A-Z rail when active.
                                 end = if (showAlphaRail) 34.dp else 16.dp,
                                 top = 8.dp,
                                 bottom = 140.dp
@@ -800,6 +829,8 @@ fun CollectionScreen(
         }
     }
 
+    // --- Modal Sheets & Dialogs ---
+
     if (showFilterSheet) {
         FilterAndSortBottomSheet(
             uiState = uiState,
@@ -902,6 +933,12 @@ fun CollectionScreen(
     }
 }
 
+// --- Summary Strip & CD Card Components ---
+
+/**
+ * Compact header bar beneath the tabs showing live collection KPIs (or filtered count),
+ * the active sort label, a quick Reset button when filters are active, and the list/grid toggle.
+ */
 @Composable
 private fun CollectionSummaryStrip(
     isWishlistTab: Boolean,
@@ -962,6 +999,10 @@ private fun CollectionSummaryStrip(
     }
 }
 
+/**
+ * High-density single-row CD card used when Compact List mode is enabled.
+ * Supports tap-to-open (or toggle selection) and long-press multi-select via `combinedClickable`.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CdCompactListCard(
@@ -1047,6 +1088,10 @@ private fun CdCompactListCard(
     }
 }
 
+/**
+ * Standard collection list card displaying cover art, title/artist, pressing subtitle, condition &
+ * rip badges, star rating, price paid, shelf/loan badge, and up to 3 preview tags.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CdListCard(
@@ -1223,6 +1268,10 @@ private fun CdListCard(
     }
 }
 
+/**
+ * Cover-forward tile card rendered inside the adaptive [LazyVerticalGrid] layout.
+ * Highlights selected state with a primary border and tinted container during multi-select.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CdGridCard(
@@ -1294,6 +1343,9 @@ private fun CdGridCard(
     }
 }
 
+// --- Empty & No-Match States ---
+
+/** Onboarding placeholder shown when the active Collection or Wishlist tab has zero CDs. */
 @Composable
 private fun EmptyCollectionState(
     isWishlist: Boolean,
@@ -1367,6 +1419,7 @@ private fun EmptyCollectionState(
     }
 }
 
+/** Recovery state shown when the tab contains CDs but none match the active search or filters. */
 @Composable
 private fun NoFilterMatchesState(
     onClearAll: () -> Unit

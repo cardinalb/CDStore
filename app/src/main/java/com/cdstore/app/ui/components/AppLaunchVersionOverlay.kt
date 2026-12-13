@@ -37,12 +37,24 @@ import com.cdstore.app.R
 import com.cdstore.app.util.AppInfo
 import kotlinx.coroutines.delay
 
+/**
+ * Full-screen launch overlay that briefly displays the CDStore logo and build version pill
+ * (from [AppInfo.fullVersionLabel]) before fading out into the main collection UI.
+ *
+ * Automatically invokes [onDismiss] after [displayDurationMs] via [LaunchedEffect], and lets the
+ * user dismiss immediately by tapping anywhere on screen (without a touch ripple).
+ *
+ * @param visible Controls [AnimatedVisibility]; switching to `false` plays a 320 ms fade-out.
+ * @param onDismiss Callback triggered either when the display timer elapses or on user tap.
+ * @param displayDurationMs How long the overlay stays visible before auto-dismissing.
+ */
 @Composable
 fun AppLaunchVersionOverlay(
     visible: Boolean,
     onDismiss: () -> Unit,
     displayDurationMs: Long = 1400L
 ) {
+    // Auto-dismiss timer is tied to `visible` so tapping early cancels the pending delay cleanly.
     LaunchedEffect(visible) {
         if (visible) {
             delay(displayDurationMs)
@@ -50,6 +62,7 @@ fun AppLaunchVersionOverlay(
         }
     }
 
+    // Fade out smoothly without an enter transition since the overlay starts visible on cold launch.
     AnimatedVisibility(
         visible = visible,
         exit = fadeOut(animationSpec = tween(durationMillis = 320))
@@ -62,6 +75,7 @@ fun AppLaunchVersionOverlay(
                 .semantics {
                     contentDescription = "CDStore $versionLabel. Tap to continue."
                 }
+                // Suppress ripple indication so tapping anywhere feels like a clean splash skip.
                 .clickable(
                     interactionSource = interactionSource,
                     indication = null,
@@ -72,6 +86,7 @@ fun AppLaunchVersionOverlay(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    // Keep the bottom "Tap to continue" hint clear of gesture/system navigation bars.
                     .navigationBarsPadding()
                     .padding(32.dp)
             ) {

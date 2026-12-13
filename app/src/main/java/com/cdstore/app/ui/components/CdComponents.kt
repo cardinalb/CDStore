@@ -74,6 +74,16 @@ import com.cdstore.app.util.DateUtils
 import com.cdstore.app.util.UrlSafety
 import java.io.File
 
+// --- Artwork & Full-Screen Zoom Viewer ---
+
+/**
+ * Square (`1:1`) album cover thumbnail that prefers [localCoverFile], falls back to an
+ * HTTPS-sanitized [coverArtUrl], and displays a vinyl/disc placeholder icon until loaded
+ * or if both sources fail.
+ *
+ * Load error flags are keyed to `(localCoverFile, safeRemoteUrl)` so changing the cover
+ * automatically retries loading.
+ */
 @Composable
 fun AlbumCoverImage(
     coverArtUrl: String?,
@@ -131,12 +141,24 @@ fun AlbumCoverImage(
     }
 }
 
+/**
+ * Full-bleed modal artwork viewer (`usePlatformDefaultWidth = false`) with pinch-to-zoom,
+ * pan, and double-tap zoom gestures.
+ *
+ * Gesture invariants:
+ * - Scale is clamped to `1x..5x`; panning is enabled only while zoomed (`scale > 1.01f`) and
+ *   snaps back to [Offset.Zero] when zoomed all the way out.
+ * - Double-tapping toggles between `1x` (resetting pan) and `2.5x`.
+ * - Single-tapping dismisses the dialog only when unzoomed (`scale <= 1.05f`) to avoid
+ *   accidental closes while inspecting zoomed details.
+ */
 @Composable
 fun FullScreenImageDialog(
     imageModel: Any,
     caption: String,
     onDismiss: () -> Unit
 ) {
+    // Reset zoom/pan whenever a different image model is opened.
     var scale by remember(imageModel) { mutableFloatStateOf(1f) }
     var offset by remember(imageModel) { mutableStateOf(Offset.Zero) }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
@@ -223,6 +245,15 @@ fun FullScreenImageDialog(
     }
 }
 
+// --- Rating & Condition Indicators ---
+
+/**
+ * 5-star rating row supporting both read-only display and interactive editing.
+ *
+ * When [onRatingChanged] is `null`, child icons are merged into a single semantic description
+ * for TalkBack; when interactive, each star acts as a button and tapping the currently selected
+ * star clears the rating back to `0`.
+ */
 @Composable
 fun StarRatingBar(
     rating: Int,
@@ -267,6 +298,10 @@ fun StarRatingBar(
     }
 }
 
+/**
+ * Compact Goldmine condition grade pill displaying [CdCondition.shortLabel].
+ * Renders nothing when [condition] is [CdCondition.UNSPECIFIED].
+ */
 @Composable
 fun ConditionBadge(
     condition: CdCondition,
@@ -288,6 +323,12 @@ fun ConditionBadge(
     }
 }
 
+// --- Duplicate Warning Card ---
+
+/**
+ * Highlighted warning card displaying up to 3 existing library copies that match a CD currently
+ * being added or scanned, with one-tap navigation to inspect each existing record.
+ */
 @Composable
 fun DuplicateWarningCard(
     duplicates: List<CdEntity>,
@@ -368,6 +409,15 @@ fun DuplicateWarningCard(
     }
 }
 
+// --- ISO-8601 Date Inputs ---
+
+/**
+ * Material 3 calendar date picker dialog reading and emitting ISO-8601 `YYYY-MM-DD` strings.
+ *
+ * Converts dates through UTC-midnight epoch milliseconds ([DateUtils.utcMillisFromIsoDate] /
+ * [DateUtils.isoDateFromUtcMillis]) as required by Material 3's [DatePicker] to prevent
+ * local-timezone day-shift discrepancies.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IsoDatePickerDialog(
@@ -404,6 +454,10 @@ fun IsoDatePickerDialog(
     }
 }
 
+/**
+ * Outlined text field for `YYYY-MM-DD` ISO dates paired with a trailing calendar icon that opens
+ * [IsoDatePickerDialog], while still allowing direct manual keyboard entry.
+ */
 @Composable
 fun IsoDateTextField(
     value: String,

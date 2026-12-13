@@ -6,15 +6,30 @@ package com.cdstore.app.util
 import com.cdstore.app.data.local.CdEntity
 import java.net.URLEncoder
 
+/** A labeled outbound HTTPS link shown on the CD detail screen (e.g., Discogs, Spotify). */
 data class ExternalLinkItem(
     val label: String,
     val url: String
 )
 
+/**
+ * Generates outbound catalog, streaming, and encyclopedia URLs for a given [CdEntity],
+ * preferring direct release pages when validated external IDs are available.
+ */
 object ExternalLinks {
 
+    // Restricts interpolated MusicBrainz IDs to UUID/identifier characters so untrusted or
+    // imported values cannot inject path traversal (`..`), query params, or URL fragments.
     private val SAFE_MBID_REGEX = Regex("^[a-zA-Z0-9-]+$")
 
+    /**
+     * Builds the ordered list of external lookup links for [cd]:
+     * - **MusicBrainz**: direct release URL if `musicBrainzReleaseId` passes [SAFE_MBID_REGEX],
+     *   otherwise an artist + title release search.
+     * - **Discogs**: direct release URL if `discogsReleaseId > 0`, else barcode search when a
+     *   barcode is present, otherwise an artist + title search.
+     * - **Spotify / YT Music / Wikipedia**: UTF-8 URL-encoded search queries.
+     */
     fun buildLinksForCd(cd: CdEntity): List<ExternalLinkItem> {
         val query = encode("${cd.artist} ${cd.title}".trim())
         val rawMbid = cd.musicBrainzReleaseId?.trim()

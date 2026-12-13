@@ -23,6 +23,14 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
+// --- Serializable Backup Schema (JSON Envelope & DTOs) ---
+
+/**
+ * Top-level JSON backup envelope written by [CollectionBackupManager.exportToJson].
+ *
+ * Schema versioning preserves backward compatibility across app releases: new fields carry
+ * defaults and `ignoreUnknownKeys = true` allows older/newer backups to deserialize cleanly.
+ */
 @Serializable
 data class CollectionBackupEnvelope(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
@@ -31,16 +39,19 @@ data class CollectionBackupEnvelope(
     val portfolioSnapshots: List<BackupPortfolioSnapshot> = emptyList()
 ) {
     companion object {
+        /** Current JSON backup schema revision (v5 includes play history & portfolio snapshots). */
         const val CURRENT_SCHEMA_VERSION = 5
     }
 }
 
+/** Serialized listening-history entry embedded under [BackupCd.playHistory]. */
 @Serializable
 data class BackupPlayEvent(
     val playedAtEpochMs: Long,
     val note: String = ""
 )
 
+/** Serialized collection valuation point used to preserve portfolio trend charts across restores. */
 @Serializable
 data class BackupPortfolioSnapshot(
     val recordedAtEpochMs: Long,
@@ -49,6 +60,11 @@ data class BackupPortfolioSnapshot(
     val totalEstimatedValue: Double
 )
 
+/**
+ * Portable JSON representation of a single CD, its tracks, attached photo metadata, and play log.
+ * Local image binaries are not inlined here; they are referenced by filename and bundled separately
+ * by [ZipBackupManager] or [GoogleDriveSyncClient].
+ */
 @Serializable
 data class BackupCd(
     val title: String,
@@ -94,6 +110,7 @@ data class BackupCd(
     val playHistory: List<BackupPlayEvent> = emptyList()
 )
 
+/** Serialized user-attached photo metadata (cover/inlay/matrix photos) linked by [fileName]. */
 @Serializable
 data class BackupPhoto(
     val fileName: String,
@@ -101,6 +118,7 @@ data class BackupPhoto(
     val addedAtEpochMs: Long = System.currentTimeMillis()
 )
 
+/** Serialized tracklist entry belonging to a [BackupCd]. */
 @Serializable
 data class BackupTrack(
     val discNumber: Int = 1,
@@ -110,6 +128,15 @@ data class BackupTrack(
     val durationMs: Long? = null
 )
 
+/**
+ * Intermediate output of parsing a JSON or CSV backup before persistence into Room.
+ *
+ * @property items Validated CDs with their tracks and photo metadata ready for import.
+ * @property failedRows Count of malformed/empty rows (missing both title and artist) skipped.
+ * @property playHistoryByItemIndex Play events keyed by index into [items] because Room primary
+ *   keys (`cdId`) are not assigned until insertion.
+ * @property portfolioSnapshots Validated historical valuation snapshots (JSON backups only).
+ */
 data class ParsedBackupResult(
     val items: List<CdWithTracks>,
     val failedRows: Int = 0,
@@ -117,6 +144,7 @@ data class ParsedBackupResult(
     val portfolioSnapshots: List<PortfolioSnapshotEntity> = emptyList()
 )
 
+/** Conflict-resolution strategy applied when importing backups into a non-empty local library. */
 enum class RestoreMode(val label: String, val description: String) {
     MERGE_EXISTING(
         label = "Merge updates",
@@ -132,6 +160,7 @@ enum class RestoreMode(val label: String, val description: String) {
     )
 }
 
+/** Summary counters returned after committing a parsed backup into the local database and media store. */
 data class ImportResult(
     val importedCount: Int,
     val skippedDuplicatesCount: Int,
@@ -140,8 +169,20 @@ data class ImportResult(
     val updatedCount: Int = 0
 )
 
+/**
+ * Stateless serializer and parser for CDStore JSON backups, CDStore CSV spreadsheets, and
+ * third-party CSV exports (including Discogs collection CSVs).
+ *
+ * Security & data hygiene invariants enforced on import/export:
+ * - CSV export neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) via a
+ *   leading single quote, which [unescapeCsvField] strips cleanly on round-trip import.
+ * - Remote cover URLs are sanitized to HTTPS only via [UrlSafety.sanitizeHttpsUrl].
+ * - Numeric fields (prices, ratings, disc/play counts, timestamps) are clamped/validated against
+ *   NaN, infinity, and out-of-range values.
+ */
 object CollectionBackupManager {
 
+    // Matches serialized CSV tracks such as "1.3 Track Title (04:12)" or "3 Track Title".
     private val CSV_TRACK_PATTERN =
         Regex("^(?:(\\d+)\\.)?(\\d+)\\s+(.+?)(?:\\s+\\((\\d+:\\d{2}(?::\\d{2})?)\\))?$")
 
@@ -152,6 +193,7 @@ object CollectionBackupManager {
         isLenient = true
     }
 
+    // Canonical 36-column header order for CDStore CSV exports.
     private val CSV_HEADERS = listOf(
         "Title",
         "Artist",
@@ -191,6 +233,12 @@ object CollectionBackupManager {
         "Added At"
     )
 
+    // --- JSON Export & Import ---
+
+    /**
+     * Serializes the collection, optional per-CD play history, and portfolio snapshots into a
+     * pretty-printed [CollectionBackupEnvelope] JSON string.
+     */
     fun exportToJson(
         items: List<CdWithTracks>,
         nowMs: Long = System.currentTimeMillis(),
@@ -213,6 +261,13 @@ object CollectionBackupManager {
         return prettyJson.encodeToString(envelope)
     }
 
+    /**
+     * Parses either a current [CollectionBackupEnvelope] JSON object or a legacy top-level JSON
+     * array of [BackupCd] entries (stripping any leading UTF-8 BOM).
+     *
+     * Entries lacking both title and artist are counted in [ParsedBackupResult.failedRows] rather
+     * than aborting the entire restore.
+     */
     fun parseJson(content: String): ParsedBackupResult {
         val trimmed = content.trim().removePrefix("\uFEFF")
         if (trimmed.isEmpty()) {
@@ -220,6 +275,7 @@ object CollectionBackupManager {
         }
         val backupCds: List<BackupCd>
         val snapshots: List<PortfolioSnapshotEntity>
+        // Accept bare JSON arrays from older exports alongside the standard envelope object.
         if (trimmed.startsWith("[")) {
             backupCds = prettyJson.decodeFromString<List<BackupCd>>(trimmed)
             snapshots = emptyList()
@@ -263,6 +319,12 @@ object CollectionBackupManager {
         )
     }
 
+    // --- CSV Export & Flexible / Discogs CSV Import ---
+
+    /**
+     * Exports [items] as an RFC 4180 CSV string using CRLF line endings and spreadsheet formula
+     * escaping. Tracklists are flattened into a single pipe-delimited column (`"1.1 Title (mm:ss)"`).
+     */
     fun exportToCsv(items: List<CdWithTracks>): String {
         val sb = StringBuilder()
         sb.append(CSV_HEADERS.joinToString(",") { escapeCsvField(it) })
@@ -317,6 +379,14 @@ object CollectionBackupManager {
         return sb.toString()
     }
 
+    /**
+     * Parses a CDStore CSV or third-party collection CSV (such as a Discogs collection export).
+     *
+     * Columns are matched case-insensitively across common header aliases (e.g., `Catalog#` /
+     * `catno`, `CollectionFolder`, `Collection Media Condition`, `release_id`, `Date Added`).
+     * Discogs placeholder values like `"Uncategorized"`, `"All"`, and `"none"` are normalized to
+     * empty/null so they don't pollute shelves or catalog numbers.
+     */
     fun parseCsv(content: String): ParsedBackupResult {
         val cleaned = content.removePrefix("\uFEFF")
         val rows = parseRfc4180Csv(cleaned)
@@ -326,6 +396,7 @@ object CollectionBackupManager {
             .mapIndexed { idx, col -> col.trim().lowercase() to idx }
             .toMap()
 
+        // Returns the first matching alias column value, unescaping any formula-protection prefix.
         fun List<String>.col(vararg names: String): String {
             for (name in names) {
                 val idx = headerIndex[name.lowercase()]
@@ -360,11 +431,13 @@ object CollectionBackupManager {
             val addedAt = parseIsoTimestampOrMillis(row.col("added at", "added", "date added"))
                 ?: System.currentTimeMillis()
             val tracks = parseTracksFromCsv(row.col("tracks", "tracklist"))
+            // Discogs exports default folders as "Uncategorized" or "All"; map those to no shelf.
             val rawLocation = row.col("location", "shelf", "storage location", "collectionfolder", "collection folder")
                 .takeUnless {
                     it.equals("Uncategorized", ignoreCase = true) ||
                         it.equals("All", ignoreCase = true)
                 }.orEmpty()
+            // Discogs uses literal "none" when a release has no catalog number.
             val rawCatNo = row.col("catalog number", "catno", "catalog", "catalog#")
                 .takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
 
@@ -414,6 +487,9 @@ object CollectionBackupManager {
         return ParsedBackupResult(items, failed)
     }
 
+    // --- CSV Tracklist & RFC 4180 Helpers ---
+
+    /** Formats a CD's tracks into a single pipe-separated cell: `disc.track Title (mm:ss)`. */
     internal fun serializeTracksForCsv(tracks: List<TrackEntity>): String {
         if (tracks.isEmpty()) return ""
         return tracks.joinToString(" | ") { track ->
@@ -424,6 +500,11 @@ object CollectionBackupManager {
         }
     }
 
+    /**
+     * Parses a pipe-separated tracklist cell back into [TrackEntity] rows.
+     * Segments that do not match [CSV_TRACK_PATTERN] fall back to plain titles on disc 1 using
+     * their 1-based segment position as the track number.
+     */
     internal fun parseTracksFromCsv(raw: String): List<TrackEntity> {
         if (raw.isBlank()) return emptyList()
         return raw.split("|").mapNotNullIndexedFallback { idx, segment ->
@@ -462,6 +543,10 @@ object CollectionBackupManager {
         return out
     }
 
+    /**
+     * Reverses the leading apostrophe added by [escapeCsvField] only when the remaining text
+     * would have triggered [isCsvFormulaRisk], preserving legitimate values that start with `'`.
+     */
     internal fun unescapeCsvField(value: String): String {
         if (value.length >= 2 && value[0] == '\'' && isCsvFormulaRisk(value.substring(1))) {
             return value.substring(1)
@@ -469,6 +554,10 @@ object CollectionBackupManager {
         return value
     }
 
+    /**
+     * Escapes a CSV cell per RFC 4180 and prepends a leading `'` if [isCsvFormulaRisk] is true
+     * so spreadsheet apps (Excel, Sheets, Calc) treat the cell as plain text rather than a formula.
+     */
     internal fun escapeCsvField(value: String): String {
         val neutralized = if (isCsvFormulaRisk(value)) "'$value" else value
         val needsQuoting = neutralized.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
@@ -479,6 +568,10 @@ object CollectionBackupManager {
         }
     }
 
+    /**
+     * Returns true if [value] begins with (or after leading whitespace begins with) a character
+     * that spreadsheet software interprets as a formula trigger (`=`, `+`, `-`, `@`, `\t`, `\r`).
+     */
     private fun isCsvFormulaRisk(value: String): Boolean {
         if (value.isEmpty()) return false
         val first = value[0]
@@ -495,6 +588,10 @@ object CollectionBackupManager {
         return false
     }
 
+    /**
+     * Stateful RFC 4180 CSV parser supporting embedded commas, CRLF/LF newlines inside quoted
+     * fields, and doubled `""` quote escapes.
+     */
     internal fun parseRfc4180Csv(input: String): List<List<String>> {
         val rows = mutableListOf<List<String>>()
         val currentRow = mutableListOf<String>()
@@ -507,6 +604,7 @@ object CollectionBackupManager {
             val ch = input[i]
             if (inQuotes) {
                 if (ch == '"') {
+                    // Two consecutive quotes inside a quoted field represent a literal `"`.
                     if (i + 1 < length && input[i + 1] == '"') {
                         currentField.append('"')
                         i += 2
@@ -525,6 +623,7 @@ object CollectionBackupManager {
                         currentField.setLength(0)
                     }
                     '\r' -> {
+                        // Consume paired LF in CRLF so a single row boundary isn't counted twice.
                         if (i + 1 < length && input[i + 1] == '\n') {
                             i++
                         }
@@ -545,6 +644,7 @@ object CollectionBackupManager {
             i++
         }
 
+        // Flush the trailing row when the file does not end with a newline.
         if (currentField.isNotEmpty() || currentRow.isNotEmpty()) {
             currentRow.add(currentField.toString())
             rows.add(currentRow.toList())
@@ -552,9 +652,14 @@ object CollectionBackupManager {
         return rows
     }
 
+    // Discogs CSV "Date Added" column uses space-separated UTC timestamps without a zone suffix.
     private val DISCOGS_DATE_TIME_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
+    /**
+     * Parses an added-at timestamp accepting epoch milliseconds, ISO-8601 instants, Discogs
+     * `yyyy-MM-dd HH:mm:ss` UTC timestamps, or flexible date-only strings (at 00:00 UTC).
+     */
     private fun parseIsoTimestampOrMillis(raw: String): Long? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -575,6 +680,9 @@ object CollectionBackupManager {
             ?.toEpochMilli()
     }
 
+    // --- Entity <-> Backup DTO Mapping ---
+
+    /** Converts a Room [CdWithTracks] aggregate and its play log into a serializable [BackupCd]. */
     private fun CdWithTracks.toBackupCd(playHistory: List<PlayHistoryEntity> = emptyList()): BackupCd {
         return BackupCd(
             title = cd.title,
@@ -637,6 +745,10 @@ object CollectionBackupManager {
         )
     }
 
+    /**
+     * Maps a deserialized [BackupCd] into Room entities while sanitizing untrusted input
+     * (HTTPS-only cover URLs, non-negative finite prices, clamped ratings, normalized barcodes).
+     */
     private fun BackupCd.toCdWithTracks(): CdWithTracks {
         val cleanBarcode = BarcodeUtils.sanitize(barcode)
         val entity = CdEntity(

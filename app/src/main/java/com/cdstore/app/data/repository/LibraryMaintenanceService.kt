@@ -33,6 +33,16 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Handles collector and background maintenance workflows delegated by [CdRepository]:
+ * - Discogs account import & collection push
+ * - Cover Art Archive extra artwork downloads
+ * - Single-flight, checkpointed, time-budgeted batch metadata & valuation enrichment
+ * - Smart duplicate CD merging with atomic play-history reassignment and cover cleanup
+ * - Global shelf (`location`) and tag rename/merge operations
+ * - Offline store-mode barcode scan queue ingestion and remote resolution
+ * - Overdue loan detection, shareable collage / Now Spinning card generation, and orphan media cleanup
+ */
 class LibraryMaintenanceService(
     private val cdDao: CdDao,
     private val musicBrainzClient: MusicBrainzClient,
@@ -45,10 +55,19 @@ class LibraryMaintenanceService(
     private val recordPortfolioSnapshotIfChanged: suspend () -> Boolean,
     private val onLibraryMutated: () -> Unit
 ) {
+    /** Single-flight mutex preventing overlapping UI-triggered and WorkManager batch enrichment runs. */
     private val batchEnrichmentRunning = AtomicBoolean(false)
 
+    /** Returns `true` while [batchRefreshMetadataAndValues] is actively executing. */
     fun isBatchEnrichmentInProgress(): Boolean = batchEnrichmentRunning.get()
 
+    // --- Discogs Account Import & Extra Artwork ---
+
+    /**
+     * Fetches the authenticated user's Discogs collection (and optionally wantlist) and ingests it
+     * through [BackupTransferCoordinator.importParsedBackup] so standard deduplication and smart
+     * merge rules apply.
+     */
     suspend fun importFromDiscogsAccount(
         usernameOverride: String? = null,
         includeWantlist: Boolean = true,
@@ -74,6 +93,15 @@ class LibraryMaintenanceService(
         }
     }
 
+    /**
+     * Downloads up to 4 supplementary images (back cover, booklet, disc, etc.) from the
+     * MusicBrainz Cover Art Archive for [mbid] and attaches them as [CdPhotoEntity] rows on [cdId].
+     *
+     * Duplicate artwork captions (e.g., multiple "Booklet" scans) are disambiguated with numeric
+     * suffixes (`"Booklet 2"`, `"Booklet 3"`, ...).
+     *
+     * @return Number of new photos saved and inserted.
+     */
     suspend fun fetchAndAttachExtraArtwork(cdId: Long, mbid: String): Result<Int> =
         withContext(Dispatchers.IO) {
             val extraResult = musicBrainzClient.fetchExtraCoverArt(mbid, maxImages = 4)
@@ -109,6 +137,24 @@ class LibraryMaintenanceService(
             }
         }
 
+    // --- Resumable Batch Metadata & Value Enrichment ---
+
+    /**
+     * Enriches owned (non-wishlist) CDs in ascending ID order with missing MusicBrainz metadata,
+     * tracklists, cached cover art, and/or Discogs market valuations.
+     *
+     * Concurrency & resumability invariants:
+     * - Guarded by [batchEnrichmentRunning] (single-flight): concurrent callers return an empty
+     *   summary immediately rather than racing on remote rate limits or checkpoints.
+     * - Checkpoints progress via [onCheckpoint] after each processed CD ID and stops cleanly when
+     *   [maxDurationMs] elapses (returning `reachedTimeBudget = true`), allowing WorkManager jobs
+     *   to resume via [startAfterCdId] on the next window. Resets the checkpoint to `0L` once a
+     *   full pass completes.
+     * - Metadata enrichment is strictly non-destructive: only blank/null fields and missing
+     *   tracklists are backfilled.
+     * - Cover caching runs with bounded concurrency via [BackupTransferCoordinator.downloadMissingCovers],
+     *   while MusicBrainz/Discogs API calls run sequentially to respect upstream rate limits.
+     */
     suspend fun batchRefreshMetadataAndValues(
         refreshMetadata: Boolean = true,
         refreshValues: Boolean = true,
@@ -127,6 +173,7 @@ class LibraryMaintenanceService(
                 .sortedBy { it.id }
             if (owned.isEmpty()) return@withContext BatchEnrichmentSummary()
 
+            // Wrap back to the start if every CD past the saved checkpoint has already been processed or deleted.
             val effectiveStartId = if (owned.any { it.id > startAfterCdId }) startAfterCdId else 0L
             val scopedOwned = if (effectiveStartId > 0L) {
                 owned.filter { it.id > effectiveStartId }
@@ -255,6 +302,7 @@ class LibraryMaintenanceService(
             }
 
             if (!timedOut) {
+                // Full pass finished within budget: clear checkpoint so the next scheduled run starts from the beginning.
                 onCheckpoint(0L)
             }
 
@@ -275,9 +323,22 @@ class LibraryMaintenanceService(
         }
     }
 
+    // --- Duplicate CD Merging ---
+
     /**
      * Merges redundant duplicate CD entries into [primaryId], preserving the richest metadata,
      * summing play counts, combining tags, photos, and play history, and cleaning up orphaned media.
+     *
+     * Smart merge rules:
+     * - Scalar metadata and collector fields keep [primaryId]'s existing non-blank/specified values
+     *   and backfill missing fields from each secondary in order.
+     * - `rating` keeps the highest value, `playCount` sums across all copies, `lastPlayedEpochMs`
+     *   keeps the latest spin, and `addedAtEpochMs` keeps the earliest acquisition timestamp.
+     * - `tags` are unioned case-insensitively; non-blank `notes` are deduplicated and joined;
+     *   `tracks` keep the primary's tracklist (or fall back to the longest secondary tracklist);
+     *   `photos` are combined and deduplicated by file name.
+     * - Database reassignment of play history, primary update, and duplicate deletion run atomically,
+     *   after which unreferenced secondary covers are removed from disk.
      */
     suspend fun mergeDuplicateCds(
         primaryId: Long,
@@ -289,6 +350,7 @@ class LibraryMaintenanceService(
         }
 
         val allIds = listOf(primaryId) + secondaryIds
+        // Chunk IN-clause lookups to stay comfortably under SQLite's bind-variable limit (999).
         val loaded = allIds.chunked(500)
             .flatMap { cdDao.getAllWithTracksByIds(it) }
             .associateBy { it.cd.id }
@@ -391,6 +453,7 @@ class LibraryMaintenanceService(
             updatePhotos = addedPhotos > 0
         )
 
+        // Only delete a secondary cover file once no remaining CD row references it.
         candidateOrphanCovers.forEach { cover ->
             if (cdDao.countByLocalCoverFileName(cover) == 0) {
                 mediaStore.delete(MediaCategory.COVER, cover)
@@ -407,6 +470,13 @@ class LibraryMaintenanceService(
     }
 
     // --- Global Shelf & Tag Rename/Merge ---
+
+    /**
+     * Globally renames shelf [oldLocation] to [newLocation] across all matching CDs.
+     * If [newLocation] is already in use, both shelves merge under [newLocation].
+     *
+     * @return Number of CD rows updated.
+     */
     suspend fun renameOrMergeLocation(oldLocation: String, newLocation: String): Int =
         withContext(Dispatchers.IO) {
             val oldClean = oldLocation.trim()
@@ -417,6 +487,15 @@ class LibraryMaintenanceService(
             count
         }
 
+    /**
+     * Globally renames, merges, or deletes [oldTag] (matched case-insensitively) across every CD's
+     * comma-separated tag list inside a single transaction.
+     *
+     * Passing `null` or a blank [newTag] strips [oldTag] from all CDs; passing an existing tag
+     * name merges both tags and deduplicates case-insensitively per CD.
+     *
+     * @return Number of CD rows modified.
+     */
     suspend fun renameOrMergeTag(oldTag: String, newTag: String?): Int =
         withContext(Dispatchers.IO) {
             val oldClean = oldTag.trim()
@@ -447,8 +526,16 @@ class LibraryMaintenanceService(
         }
 
     // --- Offline Store-Mode Barcode Queue ---
+
+    /** Observes all queued offline barcode scans ordered for the queue management UI. */
     fun observePendingScans(): Flow<List<PendingScanEntity>> = cdDao.observePendingScans()
 
+    /**
+     * Validates and enqueues a scanned barcode for deferred online resolution.
+     *
+     * Checks the local library first (owned takes precedence over wishlist) and then the existing
+     * pending queue using normalized barcodes so duplicate scans are caught immediately offline.
+     */
     suspend fun enqueueOfflineBarcode(
         rawBarcode: String,
         defaultCondition: CdCondition,
@@ -475,10 +562,21 @@ class LibraryMaintenanceService(
         OfflineEnqueueOutcome.Queued(clean)
     }
 
+    /** Removes a single entry from the offline barcode queue. */
     suspend fun removePendingScan(id: Long) = cdDao.deletePendingScanById(id)
 
+    /** Clears every entry from the offline barcode queue. */
     suspend fun clearPendingScans() = cdDao.clearAllPendingScans()
 
+    /**
+     * Sequentially resolves all `PENDING` and `FAILED` queued barcodes against remote catalogs
+     * (MusicBrainz -> Discogs):
+     * - Drops entries whose barcode was added to the owned collection in the meantime.
+     * - Unambiguous single-candidate hits are fetched and auto-saved using the queued defaults.
+     * - Multi-candidate hits are marked `STATUS_NEEDS_REVIEW` so the user can choose the exact pressing.
+     * - Empty matches become `STATUS_NOT_FOUND`; transient network/detail errors stay `STATUS_FAILED`
+     *   so they will be retried on the next sync.
+     */
     suspend fun processOfflineScanQueue(
         onProgress: (DriveSyncProgress) -> Unit = {}
     ): OfflineQueueSyncSummary = withContext(Dispatchers.IO) {
@@ -559,6 +657,9 @@ class LibraryMaintenanceService(
         )
     }
 
+    // --- Overdue Loans, Shareable Cards & Discogs Push ---
+
+    /** Returns all loaned-out CDs whose parsed `loanedDate` is at least [overdueDays] ago. */
     suspend fun getOverdueLoanedCds(overdueDays: Int): List<CdEntity> = withContext(Dispatchers.IO) {
         val today = LocalDate.now()
         cdDao.getLoanedOutCds().filter { cd ->
@@ -567,6 +668,12 @@ class LibraryMaintenanceService(
         }
     }
 
+    /**
+     * Selects up to 9 CDs for [mode], pre-caches any missing cover art for those titles, and
+     * renders a shareable PNG collage into temporary export storage.
+     *
+     * @return Pair of the shareable `FileProvider` [Uri] and the number of covers rendered.
+     */
     suspend fun createShareableCollage(
         mode: CollageMode,
         onProgress: (DriveSyncProgress) -> Unit = {}
@@ -585,6 +692,10 @@ class LibraryMaintenanceService(
         uri to count
     }
 
+    /**
+     * Ensures cover art for [cdId] is cached locally and renders a shareable "Now Spinning" PNG
+     * summary card into temporary export storage.
+     */
     suspend fun createShareableNowSpinningCard(cdId: Long): Uri = withContext(Dispatchers.IO) {
         var item = cdDao.getByIdWithTracks(cdId)
             ?: throw IllegalArgumentException("CD not found")
@@ -605,6 +716,13 @@ class LibraryMaintenanceService(
         uri
     }
 
+    /**
+     * Adds [cd] to the user's Discogs collection using the configured Personal Access Token.
+     *
+     * Resolves a Discogs release ID via existing `discogsReleaseId` -> barcode search ->
+     * title+artist search, pushes the release, and backfills the matched `discogsReleaseId`
+     * locally when newly discovered.
+     */
     suspend fun pushCdToDiscogsCollection(cd: CdEntity): Result<Long> = withContext(Dispatchers.IO) {
         val token = preferences.getDiscogsToken()
         if (token.isBlank()) {
@@ -629,12 +747,21 @@ class LibraryMaintenanceService(
         pushed
     }
 
+    // --- Storage Usage & Orphan Media Cleanup ---
+
+    /**
+     * Audits on-disk cover art, user photos, unreferenced orphan files, and app caches.
+     *
+     * @param pendingUndo Optional undo-delete snapshot whose media files are treated as still
+     * referenced so they are not misclassified as orphans while an Undo snackbar is active.
+     */
     suspend fun inspectStorageUsage(pendingUndo: DeletedCdsSnapshot? = null): StorageUsageSummary =
         withContext(Dispatchers.IO) {
             val referencedCovers = cdDao.getAllReferencedCoverFileNames()
                 .mapTo(HashSet()) { FileMediaStorage.sanitizeFileName(it) }
             val referencedPhotos = cdDao.getAllReferencedPhotoFileNames()
                 .mapTo(HashSet()) { FileMediaStorage.sanitizeFileName(it) }
+            // Protect media owned by a pending undoable delete from being counted as orphaned.
             pendingUndo?.items?.forEach { item ->
                 item.cd.localCoverFileName?.takeIf(String::isNotBlank)?.let {
                     referencedCovers.add(FileMediaStorage.sanitizeFileName(it))
@@ -683,12 +810,19 @@ class LibraryMaintenanceService(
             )
         }
 
+    /**
+     * Deletes on-disk cover and photo files no longer referenced by any CD row (excluding files
+     * protected by [pendingUndo]) and clears transient app caches.
+     *
+     * Verifies each file's deletion before adding its size to [StorageCleanResult.freedBytes].
+     */
     suspend fun cleanOrphanMediaAndCache(pendingUndo: DeletedCdsSnapshot? = null): StorageCleanResult =
         withContext(Dispatchers.IO) {
             val referencedCovers = cdDao.getAllReferencedCoverFileNames()
                 .mapTo(HashSet()) { FileMediaStorage.sanitizeFileName(it) }
             val referencedPhotos = cdDao.getAllReferencedPhotoFileNames()
                 .mapTo(HashSet()) { FileMediaStorage.sanitizeFileName(it) }
+            // Keep files referenced by an active Undo snackbar intact in case the user restores the CD(s).
             pendingUndo?.items?.forEach { item ->
                 item.cd.localCoverFileName?.takeIf(String::isNotBlank)?.let {
                     referencedCovers.add(FileMediaStorage.sanitizeFileName(it))

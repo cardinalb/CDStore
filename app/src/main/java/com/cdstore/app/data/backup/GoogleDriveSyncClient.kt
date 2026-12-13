@@ -34,12 +34,14 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Snapshot of incremental sync progress emitted during [GoogleDriveSyncClient.uploadBackup] and [GoogleDriveSyncClient.downloadBackup]. */
 data class DriveSyncProgress(
     val completedSteps: Int,
     val totalSteps: Int,
     val message: String
 )
 
+/** Summary returned after a successful [GoogleDriveSyncClient.uploadBackup]. */
 data class DriveUploadSummary(
     val cdCount: Int,
     val uploadedImagesCount: Int,
@@ -47,12 +49,19 @@ data class DriveUploadSummary(
     val folderName: String = GoogleDriveSyncClient.BACKUP_FOLDER_NAME
 )
 
+/** Result returned by [GoogleDriveSyncClient.downloadBackup] containing parsed metadata and downloaded image count. */
 data class DriveDownloadResult(
     val parsedBackup: ParsedBackupResult,
     val downloadedImagesCount: Int
 )
 
+/**
+ * Thrown when an upload is attempted with an empty local library while a backup already exists
+ * in Google Drive and `allowOverwriteWithEmpty` is `false`.
+ */
 class EmptyBackupOverwriteException(message: String) : IOException(message)
+
+// --- Google Drive v3 Wire DTOs ---
 
 @Serializable
 private data class DriveFileItem(
@@ -80,6 +89,29 @@ private data class DriveUpdateMetadata(
     val mimeType: String? = null
 )
 
+/**
+ * Lightweight Google Drive v3 REST API sync client built on [OkHttpClient].
+ *
+ * Remote folder layout under the user's My Drive root (accessible via `drive.file` scope):
+ * ```
+ * CDStore Backup/
+ *   cdstore-backup.json      (updated in place via PATCH)
+ *   cdstore-collection.csv   (updated in place via PATCH)
+ *   images/
+ *     covers/<fileName>      (uploaded/downloaded incrementally by filename)
+ *     photos/<fileName>      (uploaded/downloaded incrementally by filename)
+ * ```
+ *
+ * Key design & safety invariants:
+ * - **Incremental media sync**: Filenames are immutable content-derived/UUID names, so existing
+ *   remote images are skipped on upload and already-cached local images are skipped on download.
+ * - **Empty-library guard**: Uploading 0 CDs refuses to overwrite an existing cloud backup unless
+ *   explicitly confirmed via `allowOverwriteWithEmpty = true`.
+ * - **Bounded concurrency & memory**: Up to [TRANSFER_CONCURRENCY] (4) parallel image transfers via
+ *   a [Semaphore], and every download enforces a hard [MAX_DRIVE_DOWNLOAD_BYTES] (25 MB) ceiling.
+ * - **Resilient retries**: HTTP 429 (respecting `Retry-After`), 5xx, and transient [IOException]s
+ *   are retried up to [MAX_ATTEMPTS] times; 4xx auth/permission errors fail fast.
+ */
 class GoogleDriveSyncClient(
     private val httpClient: OkHttpClient,
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
@@ -90,6 +122,18 @@ class GoogleDriveSyncClient(
         encodeDefaults = false
     }
 
+    // --- Public Upload & Download Entry Points ---
+
+    /**
+     * Incrementally syncs cover art, user photos, and both JSON and CSV collection snapshots to
+     * `CDStore Backup/` in Google Drive.
+     *
+     * Images are uploaded before the JSON/CSV manifests so a partial/interrupted upload never
+     * leaves the remote backup pointing to images that haven't landed in Drive yet.
+     *
+     * @throws EmptyBackupOverwriteException if [items] is empty, [allowOverwriteWithEmpty] is
+     *   `false`, and a remote JSON or CSV backup already exists.
+     */
     suspend fun uploadBackup(
         accessToken: String,
         items: List<CdWithTracks>,
@@ -133,6 +177,7 @@ class GoogleDriveSyncClient(
             coversDeferred.await() to photosDeferred.await()
         }
 
+        // Diff referenced local filenames against Drive folder listings so only missing images upload.
         val coversToCheck = items.mapNotNull { item ->
             item.cd.localCoverFileName?.takeIf(String::isNotBlank)?.let { FileMediaStorage.sanitizeFileName(it) }
         }.distinct()
@@ -152,6 +197,7 @@ class GoogleDriveSyncClient(
             if (photoName in existingPhotos) skippedImages++ else newPhotos.add(photoName)
         }
 
+        // +2 accounts for the final JSON and CSV manifest uploads.
         val totalSteps = newCovers.size + newPhotos.size + 2
         val completed = AtomicInteger(0)
         val uploadedImages = AtomicInteger(0)
@@ -256,6 +302,11 @@ class GoogleDriveSyncClient(
         )
     }
 
+    /**
+     * Downloads and parses the latest backup from `CDStore Backup/` (preferring the richer JSON
+     * envelope and falling back to CSV if JSON is absent), then incrementally fetches only the
+     * referenced cover and photo files that are not already present in [mediaStorage].
+     */
     suspend fun downloadBackup(
         accessToken: String,
         mediaStorage: MediaStorage,
@@ -366,14 +417,18 @@ class GoogleDriveSyncClient(
         )
     }
 
+    // --- Drive v3 Folder & File REST Operations ---
+
     private suspend fun findOrCreateFolder(accessToken: String, name: String, parentId: String?): String {
         return findFolder(accessToken, name, parentId) ?: createFolder(accessToken, name, parentId)
     }
 
+    /** Escapes backslashes and single quotes for Drive API `q=` single-quoted string literals. */
     private fun escapeDriveQueryValue(value: String): String {
         return value.replace("\\", "\\\\").replace("'", "\\'")
     }
 
+    /** Looks up a non-trashed folder by exact [name] inside [parentId] (or My Drive `'root'` when null). */
     private suspend fun findFolder(accessToken: String, name: String, parentId: String?): String? {
         val escapedName = escapeDriveQueryValue(name)
         val parentClause = if (parentId != null) {
@@ -426,6 +481,7 @@ class GoogleDriveSyncClient(
         return json.decodeFromString<DriveFileItem>(respBody).id
     }
 
+    /** Lists every non-trashed child inside [folderId], transparently following `nextPageToken` pagination. */
     private suspend fun listFilesInFolder(accessToken: String, folderId: String): List<DriveFileItem> {
         val results = mutableListOf<DriveFileItem>()
         var pageToken: String? = null
@@ -455,6 +511,11 @@ class GoogleDriveSyncClient(
         return results
     }
 
+    /**
+     * Uploads file metadata and raw bytes in a single `multipart/related` request.
+     * Uses `POST /files` with `parents` when creating a new file, or `PATCH /files/{id}` (omitting
+     * `parents`, which Drive v3 rejects in PATCH bodies) when updating an existing file in place.
+     */
     private suspend fun uploadOrUpdateFile(
         accessToken: String,
         existingFileId: String?,
@@ -505,6 +566,7 @@ class GoogleDriveSyncClient(
         return json.decodeFromString<DriveFileItem>(respBody).id
     }
 
+    /** Downloads raw media bytes for [fileId] while enforcing the [MAX_DRIVE_DOWNLOAD_BYTES] cap. */
     private suspend fun downloadFileBytes(accessToken: String, fileId: String): ByteArray {
         val url = apiBaseUrl.toHttpUrl().newBuilder()
             .addPathSegment("files")
@@ -520,6 +582,8 @@ class GoogleDriveSyncClient(
 
         return executeDriveWithRetry(request, "download file") { response ->
             val body = response.body ?: return@executeDriveWithRetry ByteArray(0)
+            // Fast-fail on declared Content-Length before allocating, then also enforce while streaming
+            // in case the server omits Content-Length (chunked transfer).
             val declaredLength = body.contentLength()
             if (declaredLength > MAX_DRIVE_DOWNLOAD_BYTES) {
                 throw NonRetryableDriveException("Google Drive file exceeds maximum allowed download size (25 MB).")
@@ -528,14 +592,22 @@ class GoogleDriveSyncClient(
         }
     }
 
+    // --- Retry, Backoff & Bounded I/O ---
+
     private suspend fun executeDriveStringWithRetry(request: Request, action: String): String {
         return executeDriveWithRetry(request, action) { response ->
             response.body?.string().orEmpty()
         }
     }
 
+    /** Signals a terminal Drive API or validation error (e.g. HTTP 401/403/404 or oversized file) that must not be retried. */
     private class NonRetryableDriveException(message: String) : IOException(message)
 
+    /**
+     * Executes an OkHttp [request] cancellably with up to [MAX_ATTEMPTS] attempts.
+     * Retries HTTP 429 (honoring `Retry-After` clamped to 0.5–10 s), HTTP 5xx, and transient
+     * [IOException]s; propagates [CancellationException] and [NonRetryableDriveException] immediately.
+     */
     private suspend fun <T> executeDriveWithRetry(
         request: Request,
         action: String,
@@ -596,6 +668,7 @@ class GoogleDriveSyncClient(
         data class Retry(val exception: IOException, val backoffMs: Long) : DriveAttemptOutcome<Nothing>
     }
 
+    /** Reads [input] into memory, aborting with [NonRetryableDriveException] if it exceeds [maxBytes]. */
     private fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
@@ -612,6 +685,7 @@ class GoogleDriveSyncClient(
         return out.toByteArray()
     }
 
+    /** Formats Drive HTTP error responses into user-facing diagnostics while truncating raw response bodies. */
     private fun formatHttpError(code: Int, body: String?, action: String): String {
         return when (code) {
             401 -> "Google Drive authorization expired (HTTP 401). Please tap Sync again to re-authorize."

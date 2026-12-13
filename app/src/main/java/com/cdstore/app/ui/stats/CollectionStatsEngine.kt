@@ -16,11 +16,18 @@ import java.util.EnumMap
 import java.util.Locale
 import kotlin.random.Random
 
+/** Single label/count datum rendered in a horizontal breakdown bar chart. */
 data class StatBar(
     val label: String,
     val count: Int
 )
 
+/**
+ * Aggregated analytics snapshot for the user's library.
+ * All counters, financial totals, and breakdown lists reflect **owned** CDs only (excluding wishlist
+ * entries, which are counted separately in [wishlistCount]). Nullable financial metrics stay `null`
+ * rather than `0.0` when no priced/valued discs exist so the UI can omit empty financial rows.
+ */
 data class CollectionStats(
     val ownedCount: Int = 0,
     val wishlistCount: Int = 0,
@@ -46,6 +53,7 @@ data class CollectionStats(
     val topTags: List<StatBar> = emptyList(),
     val mostPlayed: List<CdWithTracks> = emptyList()
 ) {
+    /** Net unrealized gain/loss (`totalEstimatedValue - totalSpent`), or `null` if either figure is absent. */
     val estimatedProfitLoss: Double?
         get() = if (totalSpent != null && totalEstimatedValue != null) {
             totalEstimatedValue - totalSpent
@@ -54,6 +62,10 @@ data class CollectionStats(
         }
 }
 
+/**
+ * Pool selection strategies for the "Spin a Random CD" picker.
+ * Each mode narrows owned CDs to a preferred subset and falls back to all owned CDs if that subset is empty.
+ */
 enum class RandomPickMode(val label: String) {
     ANY("Any Owned CD"),
     UNPLAYED("Unplayed / Least Played"),
@@ -62,8 +74,13 @@ enum class RandomPickMode(val label: String) {
     NOT_LOANED("On Shelf (Not Loaned)")
 }
 
+/**
+ * Pure, stateless analytics and random-CD selection engine designed to run on [kotlinx.coroutines.Dispatchers.Default]
+ * and be unit-tested without Android framework dependencies.
+ */
 object CollectionStatsEngine {
 
+    // Pairs the first-seen display casing with a mutable count so case-insensitive buckets keep clean labels.
     private class LabelCounter(val displayLabel: String, var count: Int = 0)
 
     private val STAT_BAR_COMPARATOR = compareByDescending<StatBar> { it.count }
@@ -72,6 +89,10 @@ object CollectionStatsEngine {
     private val MOST_PLAYED_COMPARATOR = compareByDescending<CdEntity> { it.playCount }
         .thenByDescending { it.lastPlayedEpochMs ?: 0L }
 
+    /**
+     * Computes full [CollectionStats] from [CdWithTracks] graphs, delegating core aggregation to
+     * [computeFromCds] and re-hydrating [CollectionStats.mostPlayed] with their original track lists.
+     */
     fun compute(allItems: List<CdWithTracks>): CollectionStats {
         if (allItems.isEmpty()) return CollectionStats()
         val itemById = HashMap<Long, CdWithTracks>(allItems.size)
@@ -88,6 +109,12 @@ object CollectionStatsEngine {
         )
     }
 
+    /**
+     * Single-pass O(N) aggregation over [CdEntity] rows (no track joins required).
+     * Counts wishlist items separately, aggregates KPIs and financial totals across owned CDs,
+     * caps ranked breakdowns (`topArtists`, `topGenres`, `byLocation`, `topTags`) at top 8,
+     * orders `byDecade` chronologically, and returns up to 5 [CollectionStats.mostPlayed] discs.
+     */
     fun computeFromCds(allCds: List<CdEntity>): CollectionStats {
         var ownedCount = 0
         var wishlistCount = 0
@@ -154,6 +181,7 @@ object CollectionStatsEngine {
             }
 
             if (cd.tags.isNotBlank()) {
+                // Deduplicate tags per CD so repeated tags on one album cannot inflate its tag count.
                 val seenInCd = HashSet<String>()
                 forEachCsvToken(cd.tags) { token ->
                     val key = token.lowercase()
@@ -225,6 +253,13 @@ object CollectionStatsEngine {
         )
     }
 
+    /**
+     * Enriches base [stats] with timestamped play-history metrics: current-month play count,
+     * consecutive-day listening streak, and a fixed 6-month sliding window of monthly play bars.
+     *
+     * @param nowMs Injectable wall-clock timestamp in epoch milliseconds for deterministic testing.
+     * @param zoneId Time zone used to bucket epoch timestamps into calendar days and months.
+     */
     fun enrichWithPlayHistory(
         stats: CollectionStats,
         history: List<PlayHistoryEntity>,
@@ -248,7 +283,8 @@ object CollectionStatsEngine {
 
         val playsThisMonth = countsByMonth[currentMonth] ?: 0
 
-        // Count consecutive calendar days ending today (or yesterday if not yet spun today)
+        // Count consecutive calendar days ending today (or yesterday if not yet spun today so an
+        // active streak isn't prematurely reset before the user plays a CD today).
         var streak = 0
         var cursor = if (today in activeDays) today else today.minusDays(1)
         while (cursor in activeDays) {
@@ -256,6 +292,7 @@ object CollectionStatsEngine {
             cursor = cursor.minusDays(1)
         }
 
+        // Fixed 6-month window from oldest to current month, zero-filling quiet months.
         val monthlyBars = (5 downTo 0).map { monthsAgo ->
             val ym = currentMonth.minusMonths(monthsAgo.toLong())
             StatBar(ym.format(monthFormatter), countsByMonth[ym] ?: 0)
@@ -268,6 +305,7 @@ object CollectionStatsEngine {
         )
     }
 
+    /** Convenience overload of [pickRandomCdEntity] returning the matching [CdWithTracks] wrapper. */
     fun pickRandomCd(
         allItems: List<CdWithTracks>,
         mode: RandomPickMode = RandomPickMode.ANY,
@@ -285,6 +323,17 @@ object CollectionStatsEngine {
         return allItems.firstOrNull { it.cd.id == pickedEntity.id }
     }
 
+    /**
+     * Selects a random **owned** (non-wishlist) CD according to [mode] using tiered pool narrowing:
+     * - [RandomPickMode.ANY]: uniform pick across all owned CDs.
+     * - [RandomPickMode.UNPLAYED]: narrows to CDs tied for the minimum `playCount` (0 first, then least-played).
+     * - [RandomPickMode.REDISCOVER]: prioritizes CDs never played or untouched for 180+ days, falling back to all owned CDs.
+     * - [RandomPickMode.TOP_RATED]: prioritizes 4★–5★ CDs, falling back to all owned CDs.
+     * - [RandomPickMode.NOT_LOANED]: prioritizes on-shelf discs (`!isLoanedOut`), falling back to all owned CDs.
+     *
+     * When [excludeCdId] is provided and the eligible pool has more than one disc, the previously
+     * picked CD is excluded so repeated spins always surface a different album.
+     */
     fun pickRandomCdEntity(
         allCds: List<CdEntity>,
         mode: RandomPickMode = RandomPickMode.ANY,
@@ -302,6 +351,7 @@ object CollectionStatsEngine {
                 owned.filter { it.playCount == minPlays }
             }
             RandomPickMode.REDISCOVER -> {
+                // 180-day threshold (~6 months) to surface forgotten shelves before falling back to all owned.
                 val sixMonthsAgoMs = nowMs - 180L * 24L * 60L * 60L * 1000L
                 owned.filter { it.lastPlayedEpochMs == null || it.lastPlayedEpochMs < sixMonthsAgoMs }
                     .ifEmpty { owned }
@@ -313,6 +363,7 @@ object CollectionStatsEngine {
                 owned.filter { !it.isLoanedOut }.ifEmpty { owned }
             }
         }
+        // Prevent consecutive "Spin Again" clicks from repeating the same CD whenever alternatives exist.
         val withoutPrevious = if (excludeCdId != null && pool.size > 1) {
             pool.filterNot { it.id == excludeCdId }
         } else {
@@ -321,6 +372,7 @@ object CollectionStatsEngine {
         return withoutPrevious[random.nextInt(withoutPrevious.size)]
     }
 
+    /** Allocation-light inline scanner over comma-separated values that trims whitespace and skips blanks. */
     private inline fun forEachCsvToken(raw: String, action: (String) -> Unit) {
         var start = 0
         val len = raw.length

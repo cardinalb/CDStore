@@ -31,6 +31,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+/**
+ * Immutable UI state rendered by [CollectionScreen], combining whole-library KPIs and filter
+ * picklist options with the currently filtered/sorted/grouped view of the active tab.
+ */
 data class CollectionUiState(
     val ownedCount: Int = 0,
     val wishlistCount: Int = 0,
@@ -46,6 +50,10 @@ data class CollectionUiState(
     val isLoading: Boolean = true
 )
 
+/**
+ * Intermediate snapshot derived from Room emissions so whole-library totals and distinct
+ * filter options are only recomputed when database rows change—not on every search keystroke.
+ */
 private data class LibrarySnapshot(
     val summaries: List<CdSummary>,
     val ownedCount: Int,
@@ -58,6 +66,18 @@ private data class LibrarySnapshot(
     val availableTags: List<String>
 )
 
+/**
+ * State holder for [CollectionScreen].
+ *
+ * Coordinates a two-stage reactive pipeline:
+ * 1. [librarySnapshotFlow] computes library-wide KPIs and filter options from lightweight [CdSummary]
+ *    rows whenever Room emits changes.
+ * 2. [effectiveFilterAndTrackHitsFlow] debounces text queries and executes SQLite FTS4 track-title
+ *    lookups on [Dispatchers.IO] via `mapLatest`, cancelling stale searches as the user types.
+ *
+ * Both streams combine on [Dispatchers.Default] into [uiState]. Also manages persisted display
+ * preferences, multi-select batch edits, undoable bulk delete forwarding, and random CD spinning.
+ */
 @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class CollectionViewModel(
     private val repository: CdRepository,
@@ -88,10 +108,11 @@ class CollectionViewModel(
 
     val pendingUndoDelete: StateFlow<DeletedCdsSnapshot?> = repository.pendingUndoDelete
 
+    // Written on Dispatchers.Default in librarySnapshotFlow and read on Main by spinRandomCd.
     @Volatile
     private var latestSummaries: List<CdSummary> = emptyList()
 
-    // Recomputes library KPIs and filter options only when the underlying Room data changes
+    // Recomputes library KPIs and filter options only when the underlying Room data changes.
     private val librarySnapshotFlow = repository.observeAllSummaries()
         .map { summaries ->
             latestSummaries = summaries
@@ -99,11 +120,14 @@ class CollectionViewModel(
         }
         .flowOn(Dispatchers.Default)
 
+    // Debounce typing by 150ms to avoid spamming FTS4 queries, but emit cleared queries immediately.
     private val debouncedQueryFlow = _searchQuery
         .map { it.trim() }
         .distinctUntilChanged()
         .debounce { query -> if (query.isEmpty()) 0L else 150L }
 
+    // Combines structured filter facets with the debounced query and queries SQLite FTS4 (with fallback)
+    // for CDs matching track titles. mapLatest cancels any in-flight DB lookup if the query changes.
     private val effectiveFilterAndTrackHitsFlow = combine(
         nonQueryFilterFlow,
         debouncedQueryFlow
@@ -118,6 +142,7 @@ class CollectionViewModel(
         filter to trackCdIds
     }.flowOn(Dispatchers.IO)
 
+    /** Filtered, sorted, and optionally grouped collection state kept warm for 5s across config changes. */
     val uiState: StateFlow<CollectionUiState> = combine(
         librarySnapshotFlow,
         effectiveFilterAndTrackHitsFlow
@@ -154,30 +179,39 @@ class CollectionViewModel(
             initialValue = CollectionUiState()
         )
 
+    // --- Search, Tab & Filter Mutations ---
+
     fun updateQuery(query: String) {
         _searchQuery.value = query
     }
 
+    /** Switches between Collection and Wishlist tabs, clearing active multi-selection to avoid cross-tab edits. */
     fun setShowWishlist(showWishlist: Boolean) {
         _selectedIds.value = emptySet()
         nonQueryFilterFlow.update { it.copy(showWishlist = showWishlist) }
     }
 
     fun updateLoanedOutOnly(only: Boolean) = nonQueryFilterFlow.update { it.copy(loanedOutOnly = only) }
+
+    /** Toggles the unripped filter; enabling it automatically clears [CollectionFilterState.rippedOnly]. */
     fun updateUnrippedOnly(only: Boolean) = nonQueryFilterFlow.update {
         it.copy(unrippedOnly = only, rippedOnly = if (only) false else it.rippedOnly)
     }
+
+    /** Toggles the ripped filter; enabling it automatically clears [CollectionFilterState.unrippedOnly]. */
     fun updateRippedOnly(only: Boolean) = nonQueryFilterFlow.update {
         it.copy(rippedOnly = only, unrippedOnly = if (only) false else it.unrippedOnly)
     }
     fun updateArtistFilter(artist: String?) = nonQueryFilterFlow.update { it.copy(selectedArtist = artist) }
     fun updateDecadeFilter(decade: Int?) = nonQueryFilterFlow.update { it.copy(selectedDecade = decade) }
 
+    /** Updates list grouping mode and persists the preference across app restarts. */
     fun updateGroupMode(mode: GroupMode) {
         appPreferences?.setGroupModeName(mode.name)
         nonQueryFilterFlow.update { it.copy(groupMode = mode) }
     }
 
+    /** Updates collection sort order and persists the preference across app restarts. */
     fun updateSort(sortOption: SortOption) {
         appPreferences?.setSortOptionName(sortOption.name)
         nonQueryFilterFlow.update { it.copy(sortOption = sortOption) }
@@ -189,6 +223,10 @@ class CollectionViewModel(
     fun updateTagFilter(tag: String?) = nonQueryFilterFlow.update { it.copy(selectedTag = tag) }
     fun updateMinRating(minRating: Int) = nonQueryFilterFlow.update { it.copy(minRating = minRating.coerceIn(0, 5)) }
 
+    /**
+     * Replaces all active filters with a single drill-down selection originating from [com.cdstore.app.ui.stats.StatsScreen].
+     * Clears search query, multi-selection, minimum rating, and grouping while keeping the user's sort order.
+     */
     fun applyDrillDownFilter(
         showWishlist: Boolean = false,
         loanedOutOnly: Boolean = false,
@@ -221,6 +259,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Resets all facet filters and grouping while preserving the active tab, search query, and sort option. */
     fun clearFilters() {
         appPreferences?.setGroupModeName(GroupMode.NONE.name)
         nonQueryFilterFlow.update {
@@ -240,12 +279,15 @@ class CollectionViewModel(
         }
     }
 
+    // --- Multi-Select & Batch Actions ---
+
     fun toggleSelection(cdId: Long) {
         _selectedIds.update { current ->
             if (cdId in current) current - cdId else current + cdId
         }
     }
 
+    /** Selects all CDs currently visible under the active tab, search query, and filters. */
     fun selectAllVisible() {
         val visibleIds = uiState.value.items.map { it.cd.id }.toSet()
         _selectedIds.value = visibleIds
@@ -255,6 +297,7 @@ class CollectionViewModel(
         _selectedIds.value = emptySet()
     }
 
+    /** Updates the shelf/location on all selected CDs and exits multi-select mode. */
     fun bulkMoveToLocation(location: String) {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
@@ -264,6 +307,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Appends [tag] (deduplicated per CD by the repository) to all selected CDs and exits multi-select mode. */
     fun bulkAddTag(tag: String) {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty() || tag.isBlank()) return
@@ -273,6 +317,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Sets the condition grade on all selected CDs and exits multi-select mode. */
     fun bulkUpdateCondition(condition: CdCondition) {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
@@ -282,6 +327,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Marks all selected CDs as ripped (with [ripFormat]) or unripped and exits multi-select mode. */
     fun bulkMarkRipped(isRipped: Boolean, ripFormat: String) {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
@@ -291,6 +337,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Moves all selected CDs between the owned collection and wishlist and exits multi-select mode. */
     fun bulkSetWishlist(isWishlist: Boolean) {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
@@ -300,6 +347,7 @@ class CollectionViewModel(
         }
     }
 
+    /** Deletes all selected CDs into the repository's undo buffer and exits multi-select mode. */
     fun bulkDeleteSelected() {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
@@ -309,18 +357,23 @@ class CollectionViewModel(
         }
     }
 
+    /** Restores the most recently deleted CD(s) from the repository's pending undo snapshot. */
     fun undoDelete() {
         viewModelScope.launch {
             repository.undoPendingDelete()
         }
     }
 
+    /** Finalizes a pending delete after the undo snackbar expires or is dismissed. */
     fun dismissUndoDelete() {
         viewModelScope.launch {
             repository.dismissPendingUndoDelete()
         }
     }
 
+    // --- Layout & Random CD Picker ---
+
+    /** Toggles between list and grid layout and persists the choice in preferences. */
     fun toggleViewMode() {
         _isGridView.update { current ->
             val next = !current
@@ -329,6 +382,10 @@ class CollectionViewModel(
         }
     }
 
+    /**
+     * Picks a random owned CD matching [mode], excluding the currently displayed pick when
+     * another eligible disc exists so consecutive spins never stall on the same album.
+     */
     fun spinRandomCd(mode: RandomPickMode = _randomMode.value) {
         _randomMode.value = mode
         _randomPick.value = CollectionStatsEngine.pickRandomCdEntity(
@@ -342,12 +399,18 @@ class CollectionViewModel(
         _randomPick.value = null
     }
 
+    /** Increments play count and logs a timestamped play history entry for the picked CD. */
     fun markRandomPickPlayed(cdId: Long) {
         viewModelScope.launch {
             repository.recordPlay(cdId)
         }
     }
 
+    /**
+     * Single-pass aggregation over all [CdSummary] rows to compute owned-collection KPIs
+     * (excluding wishlist entries from disc/artist/spend totals) and case-insensitively
+     * deduplicated filter chip options preserving first-seen capitalization.
+     */
     private fun buildSnapshot(summaries: List<CdSummary>): LibrarySnapshot {
         var ownedCount = 0
         var wishlistCount = 0
@@ -410,6 +473,7 @@ class CollectionViewModel(
     }
 
     companion object {
+        /** Creates a [ViewModelProvider.Factory] injecting [repository] and optional [appPreferences]. */
         fun factory(
             repository: CdRepository,
             appPreferences: AppPreferences? = null

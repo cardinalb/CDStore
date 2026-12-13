@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/** In-memory form representation of a track row, keyed by a transient [key] for Compose lists. */
 data class EditableTrack(
     val key: Long,
     val discNumber: Int,
@@ -41,6 +42,7 @@ data class EditableTrack(
     val durationText: String
 )
 
+/** In-memory form representation of an attached CD photo/screenshot, keyed by a transient [key]. */
 data class EditablePhoto(
     val key: Long,
     val fileName: String,
@@ -48,6 +50,10 @@ data class EditablePhoto(
     val addedAtEpochMs: Long
 )
 
+/**
+ * Complete UI state for [AddEditCdScreen], covering metadata, copy provenance, tracks, photos,
+ * live duplicate warnings, dirty tracking ([hasUnsavedChanges]), validation errors, and save output.
+ */
 data class AddEditCdUiState(
     val cdId: Long = 0L,
     val isEditMode: Boolean = false,
@@ -101,6 +107,20 @@ data class AddEditCdUiState(
     val savedCdId: Long? = null
 )
 
+/**
+ * ViewModel for adding a new CD (manually or from a barcode/search lookup draft) or editing an
+ * existing library entry.
+ *
+ * Key responsibilities & invariants:
+ * - **Dirty tracking**: All user-initiated edits flow through [updateForm], which flips
+ *   [AddEditCdUiState.hasUnsavedChanges] so the screen's back-navigation discard guard engages.
+ * - **Live duplicate detection**: In create modes (never edit mode), title/artist/barcode edits
+ *   schedule a 250 ms debounced repository duplicate check.
+ * - **Staged media lifecycle**: Newly imported photos and cropped covers are written to app storage
+ *   immediately and tracked in [stagedPhotoFiles] / [stagedCoverFiles]. Removing or replacing a
+ *   newly staged file deletes it right away without touching already-persisted DB files; saving
+ *   prunes any leftover staged files; abandoning the form triggers orphan cleanup in [onCleared].
+ */
 class AddEditCdViewModel(
     private val repository: CdRepository,
     private val existingCdId: Long?,
@@ -124,10 +144,14 @@ class AddEditCdViewModel(
     private var nextTrackKey = 1L
     private var nextPhotoKey = 1L
     private var duplicateCheckJob: Job? = null
+
+    // Tracks files created during *this* editing session (guarded by synchronized blocks) so
+    // discarded or superseded staged media can be deleted without affecting committed DB records.
     private val stagedCoverFiles = LinkedHashSet<String>()
     private val stagedPhotoFiles = LinkedHashSet<String>()
     private var savedSuccessfully = false
 
+    /** Applies a form mutation and marks [AddEditCdUiState.hasUnsavedChanges] as dirty. */
     private inline fun updateForm(crossinline transform: (AddEditCdUiState) -> AddEditCdUiState) {
         _uiState.update { state -> transform(state).copy(hasUnsavedChanges = true) }
     }
@@ -136,6 +160,13 @@ class AddEditCdViewModel(
         loadInitialData()
     }
 
+    /**
+     * Hydrates the form from one of three entry paths:
+     * 1. Editing an existing CD ([existingCdId] > 0) — starts clean (`hasUnsavedChanges = false`).
+     * 2. Reviewing a lookup result ([initialDraft] != null) — starts dirty (`hasUnsavedChanges = true`)
+     *    because backing out drops fetched metadata not yet committed to Room.
+     * 3. Manual entry (optionally pre-filled with a scanned [initialBarcode]) — starts clean.
+     */
     private fun loadInitialData() {
         viewModelScope.launch {
             when {
@@ -305,6 +336,10 @@ class AddEditCdViewModel(
     }
 
     fun updateGenre(value: String) = updateForm { it.copy(genre = value) }
+    /**
+     * Updates the remote cover URL and clears [AddEditCdUiState.localCoverFileName] so the new
+     * remote URL takes precedence over a local cover; deletes any newly staged local cover file.
+     */
     fun updateCoverArtUrl(value: String) {
         val previousLocal = _uiState.value.localCoverFileName
         updateForm { it.copy(coverArtUrl = value, localCoverFileName = null) }
@@ -316,6 +351,8 @@ class AddEditCdViewModel(
     fun updatePackagingType(value: String) = updateForm { it.copy(packagingType = value) }
     fun updateMatrixRunout(value: String) = updateForm { it.copy(matrixRunout = value) }
     fun updateIfpiCode(value: String) = updateForm { it.copy(ifpiCode = value) }
+
+    /** Toggles rip status, defaulting [AddEditCdUiState.ripFormat] to `"FLAC"` when enabled and clearing it when disabled. */
     fun updateIsRipped(value: Boolean) = updateForm {
         it.copy(
             isRipped = value,
@@ -339,6 +376,7 @@ class AddEditCdViewModel(
     fun updateLoanedTo(value: String) = updateForm { it.copy(loanedTo = value) }
     fun updateLoanedDate(value: String) = updateForm { it.copy(loanedDate = value) }
 
+    /** Case-insensitively adds or removes a tag from [AddEditCdUiState.tags]. */
     fun toggleTag(tag: String) {
         val clean = tag.trim()
         if (clean.isEmpty()) return
@@ -353,6 +391,10 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Copies one or more gallery-selected photo [uris] into private app media storage, registering
+     * each saved filename in [stagedPhotoFiles] so it can be cleaned up if the form is discarded.
+     */
     fun importPhotosFromUris(uris: List<Uri>, defaultCaption: String = "") {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -382,6 +424,10 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Imports a freshly captured camera image into permanent photo storage and always removes the
+     * intermediate [tempFile] once import finishes (or fails).
+     */
     fun importCameraCapture(tempFile: File, uri: Uri, defaultCaption: String = "Camera Photo") {
         viewModelScope.launch {
             _uiState.update { it.copy(isImportingPhoto = true) }
@@ -411,12 +457,18 @@ class AddEditCdViewModel(
         }
     }
 
+    /** Deletes an unused temporary camera capture file when the user cancels the camera intent. */
     fun cleanupTempCameraCapture(tempFile: File) {
         viewModelScope.launch {
             repository.mediaStore.deleteTempFile(tempFile)
         }
     }
 
+    /**
+     * Persists a cropped cover [bitmap] into staged cover storage, recycles the in-memory bitmap
+     * in `finally`, updates [AddEditCdUiState.localCoverFileName], and removes any previously
+     * staged cover superseded by this crop.
+     */
     fun applyCroppedCover(bitmap: Bitmap) {
         viewModelScope.launch {
             val coverName = try {
@@ -437,6 +489,10 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Deletes [fileName] from cover storage *only* if it was staged during this unsaved session,
+     * leaving any previously persisted cover file intact in case the user cancels the edit.
+     */
     private fun cleanupSupersededStagedCover(fileName: String?) {
         if (fileName.isNullOrBlank()) return
         val wasStaged = synchronized(stagedCoverFiles) { stagedCoverFiles.remove(fileName) }
@@ -457,6 +513,10 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Removes a photo from the form. Newly staged files are deleted immediately; already-persisted
+     * photos remain on disk until [save] commits so cancelling the edit never causes data loss.
+     */
     fun removePhoto(key: Long) {
         val target = _uiState.value.photos.firstOrNull { it.key == key }
         updateForm { state ->
@@ -472,6 +532,7 @@ class AddEditCdViewModel(
         }
     }
 
+    /** Appends a track to [discNumber], automatically assigning the next sequential track number on that disc. */
     fun addTrack(discNumber: Int, title: String, durationText: String) {
         if (title.isBlank()) return
         val disc = discNumber.coerceAtLeast(1)
@@ -513,6 +574,10 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Runs a 250 ms debounced duplicate check whenever title, artist, or barcode changes in
+     * create/review mode. Disabled in edit mode where the record already exists in the library.
+     */
     private fun refreshDuplicates() {
         val state = _uiState.value
         if (state.isEditMode) return
@@ -531,6 +596,11 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Validates required fields (title, artist, and optional HTTPS-only cover art URL), normalizes
+     * form text into Room entities, persists the CD + tracks + photos via [CdRepository.saveCd],
+     * and sweeps any staged media files that were replaced or removed before saving.
+     */
     fun save() {
         val state = _uiState.value
         if (state.title.isBlank()) {
@@ -621,6 +691,7 @@ class AddEditCdViewModel(
 
             val savedId = repository.saveCd(entity, trackEntities, photoEntities)
             savedSuccessfully = true
+            // Sweep any staged files created during this session that were not referenced by the saved record.
             val unusedCovers = synchronized(stagedCoverFiles) {
                 val kept = entity.localCoverFileName
                 val leftover = stagedCoverFiles.filter { it != kept }
@@ -643,6 +714,11 @@ class AddEditCdViewModel(
         }
     }
 
+    /**
+     * Cleans up any staged cover or photo files left behind when the user abandons the form
+     * without saving. Uses a detached [Dispatchers.IO] scope because [viewModelScope] is already
+     * cancelled by the time `onCleared` runs.
+     */
     override fun onCleared() {
         super.onCleared()
         if (!savedSuccessfully) {
@@ -662,6 +738,7 @@ class AddEditCdViewModel(
     }
 
     companion object {
+        /** Quick-pick suggestion tags shown alongside existing user tags in the form. */
         val PRESET_TAGS = listOf(
             "Signed",
             "Box Set",
@@ -691,6 +768,7 @@ class AddEditCdViewModel(
 
         val PRESET_RIP_FORMATS = listOf("FLAC", "ALAC", "WAV", "MP3 320", "AAC")
 
+        /** Creates a [ViewModelProvider.Factory] configured for edit, lookup-review, or manual-add mode. */
         fun factory(
             repository: CdRepository,
             existingCdId: Long? = null,

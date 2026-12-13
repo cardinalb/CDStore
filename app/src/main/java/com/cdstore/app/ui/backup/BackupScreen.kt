@@ -94,11 +94,26 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+/**
+ * Tracks which Google Drive sync action initiated an interactive OAuth consent flow so it can
+ * automatically resume once [GoogleDriveAuthHelper] returns an access token.
+ */
 private enum class PendingDriveAction {
     UPLOAD,
     RESTORE
 }
 
+/**
+ * Central backup, restore, export, and library enrichment screen.
+ *
+ * Coordinates six workflows:
+ * 1. Direct Google Drive API sync (OAuth2 via Play Services) + periodic WorkManager auto-backup.
+ * 2. Printable PDF catalog / insurance report (SAF save or FileProvider share/print).
+ * 3. Zero-setup full ZIP archive bundling JSON metadata plus covers and photos.
+ * 4. Data-only JSON / CSV export and import honoring the selected [RestoreMode].
+ * 5. Discogs collection & wantlist import (gated on a configured Keystore token).
+ * 6. Foreground (`viewModelScope`) and background (`WorkManager`) metadata & market value refresh.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BackupScreen(
@@ -108,6 +123,8 @@ fun BackupScreen(
     onOpenSettings: () -> Unit = {},
     onOpenAbout: () -> Unit = {}
 ) {
+    // --- State & WorkManager Observation ---
+
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val stats by viewModel.stats.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -134,6 +151,7 @@ fun BackupScreen(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    // Observe unique background enrichment work to show live progress and prevent concurrent runs.
     val workInfos by remember(context) {
         WorkManager.getInstance(context.applicationContext)
             .getWorkInfosForUniqueWorkFlow(BatchEnrichmentWorker.UNIQUE_WORK_NAME)
@@ -142,6 +160,7 @@ fun BackupScreen(
         it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
     }
 
+    // Even if POST_NOTIFICATIONS is denied on Android 13+, still enqueue the worker silently.
     val enrichmentNotifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -154,6 +173,8 @@ fun BackupScreen(
         snackbarHostState.showSnackbar(msg)
     }
 
+    // --- Storage Access Framework (SAF) & Google Drive Auth Helpers ---
+
     fun writeUriText(uri: Uri, text: String) {
         val out = context.contentResolver.openOutputStream(uri)
             ?: throw IOException("Unable to open destination file for writing")
@@ -165,6 +186,7 @@ fun BackupScreen(
     fun readUriText(uri: Uri): String {
         val input = context.contentResolver.openInputStream(uri)
             ?: throw IOException("Unable to open selected file")
+        // Cap in-memory text imports at 25 MB to guard against OOM on accidentally picked binaries.
         val maxBytes = 25 * 1024 * 1024
         return input.use { stream ->
             val out = ByteArrayOutputStream()
@@ -190,6 +212,7 @@ fun BackupScreen(
         }
     }
 
+    // Handles the interactive Google OAuth consent screen when silent Drive authorization needs user approval.
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
@@ -206,6 +229,7 @@ fun BackupScreen(
         }
     }
 
+    // Attempts silent OAuth token retrieval first, falling back to Play Services consent UI if required.
     fun triggerGoogleDriveSync(action: PendingDriveAction) {
         if (activity == null) {
             viewModel.showError("Unable to access Android Activity for Google sign-in.")
@@ -229,6 +253,9 @@ fun BackupScreen(
         }
     }
 
+    // --- One-Shot Share Effects & SAF Document Launchers ---
+
+    // Consume the one-shot ZIP URI immediately to avoid re-triggering on rotation; target Google Drive directly when installed.
     LaunchedEffect(uiState.pendingShareZipUri) {
         val zipUri = uiState.pendingShareZipUri ?: return@LaunchedEffect
         viewModel.consumePendingShareZip()
@@ -251,6 +278,7 @@ fun BackupScreen(
         }
     }
 
+    // Consume the one-shot PDF URI immediately and hand read permission to the user's chosen share/print target.
     LaunchedEffect(uiState.pendingSharePdfUri) {
         val pdfUri = uiState.pendingSharePdfUri ?: return@LaunchedEffect
         viewModel.consumePendingSharePdf()
@@ -267,6 +295,7 @@ fun BackupScreen(
         }
     }
 
+    // Pass lazy stream/text lambdas into BackupViewModel so ContentResolver I/O executes on Dispatchers.IO.
     val createPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { uri ->
@@ -334,6 +363,8 @@ fun BackupScreen(
 
     val today = remember { LocalDate.now().toString() }
 
+    // --- Screen Layout ---
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -378,6 +409,8 @@ fun BackupScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // --- Collection Summary, Active Progress & Status Banners ---
+
                 Text(
                     text = "${stats.cdCount} CDs • ${stats.coversCount} album covers • ${stats.photosCount} attached photos/screenshots",
                     style = MaterialTheme.typography.labelLarge,
@@ -454,7 +487,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 1. Direct Google Drive Sync + Scheduled Auto-Backup
+                // --- 1. Direct Google Drive Sync & Scheduled Auto-Backup ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -560,7 +593,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 2. Printable PDF Catalog & Insurance Report
+                // --- 2. Printable PDF Catalog & Insurance Report ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -607,7 +640,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 3. Full Backup ZIP
+                // --- 3. Full Backup ZIP (Zero-Setup Archive) ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -649,6 +682,7 @@ fun BackupScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
+                            // Include "*/*" because some Android file/cloud pickers misreport .zip MIME types.
                             onClick = { openZipLauncher.launch(arrayOf("application/zip", "*/*")) },
                             enabled = !uiState.isBusy,
                             modifier = Modifier.fillMaxWidth()
@@ -660,7 +694,7 @@ fun BackupScreen(
                     }
                 }
 
-                // Import Conflict & Duplicate Mode
+                // --- Import Conflict & Duplicate Resolution Mode ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -696,7 +730,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 4. Data-Only JSON / CSV
+                // --- 4. Data-Only Export & Import (JSON / CSV) ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -740,6 +774,7 @@ fun BackupScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedButton(
+                                // Include text/plain and "*/*" fallbacks for cloud providers that misclassify JSON/CSV.
                                 onClick = { openJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                                 enabled = !uiState.isBusy,
                                 modifier = Modifier.weight(1f)
@@ -763,7 +798,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 5. Discogs Collection & Wantlist Import
+                // --- 5. Discogs Collection & Wantlist Import ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -827,7 +862,7 @@ fun BackupScreen(
                     }
                 }
 
-                // 6. Batch Metadata & Market Value Refresh
+                // --- 6. Batch Metadata & Market Value Refresh ---
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -930,6 +965,8 @@ fun BackupScreen(
         }
     }
 
+    // --- Google Cloud OAuth Setup Guide Dialog ---
+
     if (showDriveSetupDialog) {
         AlertDialog(
             onDismissRequest = { showDriveSetupDialog = false },
@@ -962,6 +999,10 @@ fun BackupScreen(
     }
 }
 
+/**
+ * Unwraps nested [ContextWrapper] layers to locate the host [Activity] required by Google Play
+ * Services OAuth authorization APIs.
+ */
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()

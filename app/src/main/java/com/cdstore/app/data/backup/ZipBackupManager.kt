@@ -21,17 +21,40 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+/** Summary counters returned after writing a full backup ZIP via [ZipBackupManager.writeZipBackup]. */
 data class ZipExportSummary(
     val cdCount: Int,
     val coversBundledCount: Int,
     val photosBundledCount: Int
 )
 
+/** Result of reading and staging a full backup ZIP via [ZipBackupManager.readZipBackup]. */
 data class ZipReadResult(
     val parsedBackup: ParsedBackupResult,
     val restoredImagesCount: Int
 )
 
+/**
+ * Reads and writes self-contained CDStore backup ZIP archives bundling collection metadata and
+ * local media files:
+ * ```
+ * cdstore-backup.json       (DEFLATED — primary structured backup)
+ * cdstore-collection.csv    (DEFLATED — spreadsheet-friendly mirror & fallback)
+ * images/covers/<fileName>  (STORED — already-compressed JPEGs)
+ * images/photos/<fileName>  (STORED — already-compressed JPEGs)
+ * ```
+ *
+ * Security & atomicity defenses enforced on import ([readZipBackup]):
+ * - **Path traversal (Zip Slip)**: Only flat single-segment filenames under `images/covers/` and
+ *   `images/photos/` are accepted ([isSafeSingleFileName]) and sanitized via [FileMediaStorage.sanitizeFileName].
+ * - **Zip-bomb / DoS protection**: Enforces hard limits on entry count ([MAX_ZIP_ENTRIES]),
+ *   metadata entry size ([MAX_METADATA_BYTES]), per-image size ([MAX_IMAGE_ENTRY_BYTES]), and
+ *   cumulative uncompressed bytes ([MAX_TOTAL_UNCOMPRESSED_BYTES]) during streaming decompression,
+ *   never trusting untrusted ZIP header `size` fields.
+ * - **Two-phase staged restore**: Images are extracted to a temporary directory first and only
+ *   copied into live [MediaStorage] after metadata parses cleanly, skipping unreferenced or
+ *   already-present files, with guaranteed temp cleanup in `finally`.
+ */
 object ZipBackupManager {
 
     const val BACKUP_JSON_ENTRY = "cdstore-backup.json"
@@ -39,11 +62,18 @@ object ZipBackupManager {
     const val COVERS_PREFIX = "images/covers/"
     const val PHOTOS_PREFIX = "images/photos/"
 
+    // Hard ceilings against malicious/corrupt archives (zip bombs & runaway entry counts).
     private const val MAX_ZIP_ENTRIES = 10_000
     private const val MAX_METADATA_BYTES = 25L * 1024L * 1024L
     private const val MAX_IMAGE_ENTRY_BYTES = 15L * 1024L * 1024L
     private const val MAX_TOTAL_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L
 
+    // --- Export ---
+
+    /**
+     * Writes a complete backup archive containing both JSON and CSV metadata (DEFLATED) plus every
+     * unique referenced cover and photo found in [mediaStorage] (STORED uncompressed).
+     */
     fun writeZipBackup(
         items: List<CdWithTracks>,
         mediaStorage: MediaStorage,
@@ -102,6 +132,15 @@ object ZipBackupManager {
         )
     }
 
+    // --- Import & Staged Extraction ---
+
+    /**
+     * Extracts and validates a backup ZIP from [inputStream] using the default production size and
+     * entry-count limits, committing missing referenced images into [mediaStorage].
+     *
+     * @throws IllegalArgumentException if the archive violates size/entry limits or lacks both
+     *   [BACKUP_JSON_ENTRY] and [BACKUP_CSV_ENTRY].
+     */
     fun readZipBackup(
         inputStream: InputStream,
         mediaStorage: MediaStorage
@@ -114,6 +153,7 @@ object ZipBackupManager {
         maxTotalUncompressedBytes = MAX_TOTAL_UNCOMPRESSED_BYTES
     )
 
+    /** Internal overload accepting explicit zip-bomb thresholds for deterministic unit testing. */
     internal fun readZipBackup(
         inputStream: InputStream,
         mediaStorage: MediaStorage,
@@ -156,8 +196,10 @@ object ZipBackupManager {
                                 )
                                 totalBytesExtracted += bytes.size
                                 jsonText = bytes.toString(Charsets.UTF_8)
+                                // JSON is lossless; discard any CSV already read earlier in the archive.
                                 csvText = null
                             }
+                            // Only buffer CSV as a fallback when JSON hasn't been seen yet.
                             (name == BACKUP_CSV_ENTRY || name.endsWith("/$BACKUP_CSV_ENTRY")) && jsonText == null -> {
                                 val bytes = readEntryBytesBounded(
                                     zip = zip,
@@ -223,6 +265,8 @@ object ZipBackupManager {
             }.toHashSet()
 
             var restoredImages = 0
+            // Commit only images referenced by the parsed metadata (or all staged images when restoring
+            // from a CSV-only fallback that does not carry localCoverFileName / photo records).
             for ((safeName, stagedFile) in stagedCovers) {
                 if (referencedCovers.isEmpty() || safeName in referencedCovers) {
                     if (!mediaStorage.exists(MediaCategory.COVER, safeName)) {
@@ -253,6 +297,9 @@ object ZipBackupManager {
         }
     }
 
+    // --- Path-Traversal & Bounded Streaming Guards ---
+
+    /** Rejects empty names, directory separators, and `.`/`..` traversal segments inside ZIP entries. */
     private fun isSafeSingleFileName(fileName: String): Boolean {
         return fileName.isNotBlank() &&
             !fileName.contains('/') &&
@@ -261,6 +308,7 @@ object ZipBackupManager {
             fileName != ".."
     }
 
+    /** Reads the current ZIP entry into a byte array, throwing if actual inflated bytes exceed [maxEntryBytes]. */
     private fun readEntryBytesBounded(
         zip: ZipInputStream,
         maxEntryBytes: Long,
@@ -281,6 +329,10 @@ object ZipBackupManager {
         return out.toByteArray()
     }
 
+    /**
+     * Streams the current ZIP entry directly to [target] without buffering the full image in RAM,
+     * aborting and deleting [target] if actual inflated bytes exceed [maxBytes] or the entry is empty.
+     */
     private fun streamEntryToFileBounded(
         zip: ZipInputStream,
         target: File,
@@ -305,6 +357,11 @@ object ZipBackupManager {
 
     private class SizeLimitExceededException : IOException("ZIP entry exceeded size limit")
 
+    /**
+     * [FilterInputStream] wrapper over a [ZipInputStream] that enforces a strict inflated byte cap
+     * ([maxBytes]) and suppresses [close] so `use { ... }` blocks on individual entries do not
+     * prematurely close the outer archive stream.
+     */
     private class BoundedNonClosingInputStream(
         input: InputStream,
         private val maxBytes: Long
@@ -335,6 +392,9 @@ object ZipBackupManager {
         }
     }
 
+    // --- ZIP Entry Writers ---
+
+    /** Writes a text/metadata entry using standard DEFLATE compression, skipping duplicate paths. */
     private fun writeDeflatedBytesEntry(
         zip: ZipOutputStream,
         entryName: String,
@@ -347,6 +407,11 @@ object ZipBackupManager {
         zip.closeEntry()
     }
 
+    /**
+     * Writes an already-compressed image entry with [ZipEntry.STORED] (no re-compression) to keep
+     * ZIP export fast and avoid inflating JPEGs. `STORED` entries require precomputing exact `size`,
+     * `compressedSize`, and `crc` before calling [ZipOutputStream.putNextEntry].
+     */
     private fun writeStoredBytesEntry(
         zip: ZipOutputStream,
         entryName: String,

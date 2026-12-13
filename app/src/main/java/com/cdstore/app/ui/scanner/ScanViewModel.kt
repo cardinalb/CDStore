@@ -22,22 +22,42 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+/**
+ * Outcome category driving haptic and optional audio beep feedback after a scan action.
+ */
 enum class ScanFeedbackKind {
     SUCCESS,
     DUPLICATE,
     ERROR
 }
 
+/**
+ * One-shot feedback signal emitted by [ScanViewModel].
+ *
+ * The monotonically increasing [id] ensures consecutive events with the same [kind] still
+ * retrigger Compose `LaunchedEffect(feedbackEvent?.id)` handlers.
+ */
 data class ScanFeedbackEvent(
     val id: Int,
     val kind: ScanFeedbackKind
 )
 
+/**
+ * Compact inline banner state shown during Batch or Offline Store Mode when a scanned
+ * barcode matches a CD already in the collection or on the wishlist.
+ */
 sealed interface QuickCheckMatch {
     data class Owned(val cd: CdEntity) : QuickCheckMatch
     data class OnWishlist(val cd: CdEntity) : QuickCheckMatch
 }
 
+/**
+ * LIFO history entry for a CD auto-saved or promoted during Batch Shelf Scan.
+ *
+ * Records [wasWishlistPromotion] plus the original condition and shelf location so
+ * [ScanViewModel.undoLastBatchAdd] safely reverts a wishlist promotion instead of deleting
+ * the pre-existing wishlist record.
+ */
 data class BatchAddedItem(
     val cdId: Long,
     val title: String,
@@ -48,12 +68,19 @@ data class BatchAddedItem(
     val previousLocation: String = ""
 )
 
+/**
+ * Barcode deferred from Batch Shelf Scan for manual resolution (multiple catalog editions,
+ * not found, or retryable lookup failure).
+ */
 data class BatchReviewItem(
     val barcode: String,
     val reason: String,
     val candidates: List<ReleaseSearchCandidate> = emptyList()
 )
 
+/**
+ * Exclusive foreground step rendered by [ScanScreen].
+ */
 sealed interface ScanUiStep {
     data object Scanning : ScanUiStep
     data class LookingUp(val queryLabel: String, val message: String) : ScanUiStep
@@ -81,6 +108,13 @@ sealed interface ScanUiStep {
     ) : ScanUiStep
 }
 
+/**
+ * Immutable UI state snapshot owned by [ScanViewModel].
+ *
+ * @property resolvedDraft One-shot lookup draft ready to hand off to the Add/Edit CD screen.
+ * @property returnToScannerAfterDraft When `true`, saving the draft returns to the scanner
+ * (used when resolving items from Batch Mode or the Offline Queue).
+ */
 data class ScanUiState(
     val step: ScanUiStep = ScanUiStep.Scanning,
     val inputMode: ScannerInputMode = ScannerInputMode.BARCODE,
@@ -102,6 +136,11 @@ data class ScanUiState(
     val returnToScannerAfterDraft: Boolean = false
 )
 
+/**
+ * Coordinates all camera scanning workflows: single barcode lookup, continuous Batch Shelf Scan
+ * (with review queue and safe undo), Offline Store Queue persistence/sync, and Spine OCR
+ * catalog-number extraction and lookup.
+ */
 class ScanViewModel(
     private val repository: CdRepository,
     initialWishlist: Boolean = false
@@ -116,18 +155,26 @@ class ScanViewModel(
     val pendingScans: StateFlow<List<PendingScanEntity>> = repository.observePendingScans()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
+    // 3-second debounce state preventing repeated camera frames of the same barcode from firing duplicate work
     private var lastProcessedBarcode: String? = null
     private var lastProcessedTimeMs: Long = 0L
+
+    // Track in-flight queue items so they are only removed once resolved/saved, never on back-out or error
     private var activePendingScanId: Long? = null
     private var activeBatchReviewBarcode: String? = null
 
     private fun nextFeedback(current: ScanFeedbackEvent?, kind: ScanFeedbackKind): ScanFeedbackEvent =
         ScanFeedbackEvent(id = (current?.id ?: 0) + 1, kind = kind)
 
+    /** Toggles the camera flashlight overlay state. */
     fun toggleTorch() {
         _uiState.update { it.copy(torchEnabled = !it.torchEnabled) }
     }
 
+    /**
+     * Switches between Barcode and Spine OCR recognition.
+     * Entering Spine OCR disables Batch and Offline Queue modes, which operate strictly on barcodes.
+     */
     fun setInputMode(mode: ScannerInputMode) {
         _uiState.update {
             it.copy(
@@ -140,6 +187,7 @@ class ScanViewModel(
         }
     }
 
+    /** Toggles continuous Batch Shelf Scan mode (mutually exclusive with Offline Queue and Spine OCR). */
     fun toggleBatchMode() {
         _uiState.update {
             val nextBatch = !it.isBatchMode
@@ -153,6 +201,7 @@ class ScanViewModel(
         }
     }
 
+    /** Toggles Offline Store Queue mode (mutually exclusive with Batch Mode and Spine OCR). */
     fun toggleOfflineQueueMode() {
         _uiState.update {
             val nextOffline = !it.isOfflineQueueMode
@@ -174,6 +223,12 @@ class ScanViewModel(
         _uiState.update { it.copy(lastQuickCheckMatch = null) }
     }
 
+    /**
+     * Persists [rawBarcode] into the local offline queue using current batch defaults, after
+     * checking for already-owned, wishlist, or already-queued matches.
+     *
+     * @param onQueued Invoked only when a new pending row was inserted (e.g., to schedule WorkManager sync).
+     */
     fun queueBarcodeOffline(rawBarcode: String, onQueued: () -> Unit = {}) {
         val cleaned = BarcodeUtils.sanitize(rawBarcode)
         if (cleaned.isEmpty()) return
@@ -219,6 +274,10 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Immediately attempts to resolve all queued offline barcodes in the foreground,
+     * streaming progress updates into [ScanUiState.batchStatusBanner].
+     */
     fun resolveOfflineQueueNow() {
         if (_uiState.value.isSyncingOfflineQueue) return
         viewModelScope.launch {
@@ -270,6 +329,7 @@ class ScanViewModel(
         }
     }
 
+    /** Extracts plausible catalog numbers from an OCR frame and prepends up to 8 unique chips. */
     fun onOcrLinesDetected(rawLines: List<String>) {
         if (_uiState.value.step !is ScanUiStep.Scanning || _uiState.value.inputMode != ScannerInputMode.SPINE_OCR) return
         val extracted = CatalogNumberExtractor.extractCandidates(rawLines)
@@ -285,6 +345,7 @@ class ScanViewModel(
         _uiState.update { it.copy(ocrCandidates = emptyList()) }
     }
 
+    /** Queries MusicBrainz/Discogs by a spine label catalog number (from OCR chip or manual entry). */
     fun lookupCatalogNumber(catNo: String) {
         val clean = catNo.trim()
         if (clean.length < 2) return
@@ -310,6 +371,15 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Entry point for camera-detected barcodes.
+     *
+     * Rejects scans while another step or batch lookup is active, ignores codes shorter than
+     * 6 digits, and debounces identical consecutive reads for 3 seconds before routing to
+     * Offline Queue, Batch Scan, or single-CD lookup.
+     *
+     * @return `true` if the barcode was accepted for processing; `false` if ignored/debounced.
+     */
     fun onBarcodeScanned(rawBarcode: String): Boolean {
         val state = _uiState.value
         if (state.step !is ScanUiStep.Scanning) return false
@@ -336,6 +406,7 @@ class ScanViewModel(
         return true
     }
 
+    /** Routes a manually typed barcode through the active scanner workflow without camera debouncing. */
     fun onManualBarcodeSubmitted(rawBarcode: String) {
         val cleaned = BarcodeUtils.sanitize(rawBarcode)
         if (cleaned.isEmpty()) return
@@ -346,10 +417,15 @@ class ScanViewModel(
         }
     }
 
+    /** Continues remote catalog lookup after the user chooses to add another copy of an owned barcode. */
     fun proceedWithLookupDespiteDuplicate(barcode: String) {
         checkAndLookupBarcode(barcode, bypassDuplicatePause = true)
     }
 
+    /**
+     * Promotes a matched wishlist entry into the owned collection and clears any active
+     * offline-queue row that triggered the match.
+     */
     fun moveWishlistItemToCollection(
         cdId: Long,
         condition: CdCondition,
@@ -433,6 +509,10 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Fetches full release metadata (tracklist, cover art, label/catalog info) for the chosen
+     * [candidate] and publishes it to [ScanUiState.resolvedDraft] for navigation to Add/Edit CD.
+     */
     fun selectCandidate(candidate: ReleaseSearchCandidate, scannedBarcode: String) {
         viewModelScope.launch {
             _uiState.update {
@@ -449,6 +529,7 @@ class ScanViewModel(
             )
             result.fold(
                 onSuccess = { details ->
+                    // Return to scanner after saving when working through Batch or Offline queues
                     val shouldReturnToScanner = activeBatchReviewBarcode != null ||
                         activePendingScanId != null ||
                         _uiState.value.isBatchMode
@@ -475,6 +556,10 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Acknowledges navigation for [ScanUiState.resolvedDraft], resets to [ScanUiStep.Scanning],
+     * and finally removes any tracked offline-queue or batch-review entry now that it succeeded.
+     */
     fun consumeResolvedDraft() {
         val pendingId = activePendingScanId
         val reviewBarcode = activeBatchReviewBarcode
@@ -497,6 +582,7 @@ class ScanViewModel(
         }
     }
 
+    /** Resets back to the live viewfinder and clears debounce/queue tracking without deleting queued items. */
     fun resumeScanning() {
         lastProcessedBarcode = null
         activePendingScanId = null
@@ -504,6 +590,7 @@ class ScanViewModel(
         _uiState.update { it.copy(step = ScanUiStep.Scanning, resolvedDraft = null, returnToScannerAfterDraft = false) }
     }
 
+    /** Surfaces CameraX binding failures when the user is on the live scanning step. */
     fun onCameraError(message: String) {
         if (_uiState.value.step is ScanUiStep.Scanning) {
             _uiState.update {
@@ -515,6 +602,14 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Continuous Batch Shelf Scan pipeline for a single [barcode]:
+     * 1. Flags already-owned copies inline without interrupting camera flow.
+     * 2. Auto-promotes matching wishlist items (recording prior fields for safe Undo).
+     * 3. Auto-saves unambiguous single remote matches using batch defaults.
+     * 4. Defers ambiguous/unmatched/partial-error barcodes to [ScanUiState.batchReviewQueue].
+     * 5. Falls back to the persistent Offline Queue when the catalog search fails due to connectivity.
+     */
     private fun handleBatchBarcode(barcode: String) {
         viewModelScope.launch {
             _uiState.update {
@@ -537,6 +632,7 @@ class ScanViewModel(
             val wishlist = matches.filter { it.isWishlist }
             if (wishlist.isNotEmpty() && !_uiState.value.defaultWishlist) {
                 val wish = wishlist.first()
+                // Snapshot pre-promotion condition/location so Undo restores the original wishlist state
                 val prevCondition = wish.condition
                 val prevLocation = wish.location
                 repository.moveWishlistToCollection(
@@ -606,6 +702,7 @@ class ScanViewModel(
                                     }
                                 },
                                 onFailure = {
+                                    // Preserve the already-resolved candidate list so the user can retry later
                                     _uiState.update { state ->
                                         state.copy(
                                             batchBusy = false,
@@ -638,6 +735,7 @@ class ScanViewModel(
                     }
                 },
                 onFailure = { _ ->
+                    // Network outage during Batch Scan: persist to Offline Queue so scanning continues uninterrupted
                     repository.enqueueOfflineBarcode(
                         rawBarcode = barcode,
                         defaultCondition = _uiState.value.batchDefaultCondition,
@@ -655,6 +753,10 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Standard single-CD barcode check and lookup. Pauses on owned duplicates or wishlist
+     * matches unless [bypassDuplicatePause] is `true`.
+     */
     private fun checkAndLookupBarcode(barcode: String, bypassDuplicatePause: Boolean) {
         viewModelScope.launch {
             val matches = repository.findDuplicatesByBarcode(barcode)
@@ -708,6 +810,10 @@ class ScanViewModel(
         }
     }
 
+    /**
+     * Maps a remote catalog search [result] to the appropriate UI step: auto-selects a single
+     * match, tags already-owned MusicBrainz IDs on multi-match lists, or surfaces NotFound/Error.
+     */
     private suspend fun handleLookupResult(
         result: Result<List<ReleaseSearchCandidate>>,
         queryLabel: String,

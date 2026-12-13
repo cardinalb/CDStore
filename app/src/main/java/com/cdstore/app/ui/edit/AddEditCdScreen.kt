@@ -95,6 +95,15 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
 
+/**
+ * Multi-mode form screen for adding a new CD manually, reviewing a barcode/search lookup draft,
+ * or editing an existing library entry.
+ *
+ * Handles gallery photo imports (up to 10 items), camera capture with runtime `CAMERA` permission
+ * and temp-file cleanup, interactive square cover cropping via [CoverCropDialog], live duplicate
+ * warnings (in create/review modes), inline tracklist/photo-caption dialogs, and a back-navigation
+ * discard guard whenever [AddEditCdUiState.hasUnsavedChanges] is true.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AddEditCdScreen(
@@ -120,6 +129,9 @@ fun AddEditCdScreen(
     var cropSourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var customTagInput by remember { mutableStateOf("") }
 
+    // --- Activity Result Launchers & Media Capture ---
+
+    // Photo Picker launcher for attaching up to 10 gallery photos; files are staged in the ViewModel.
     val pickPhotosLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->
@@ -128,6 +140,7 @@ fun AddEditCdScreen(
         }
     }
 
+    // Single-image picker feeding directly into the square cover cropper.
     val pickCoverForCropLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -138,6 +151,7 @@ fun AddEditCdScreen(
         }
     }
 
+    // Camera capture launcher: imports on success, or deletes the unused temp FileProvider file on cancel.
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
@@ -174,8 +188,11 @@ fun AddEditCdScreen(
         }
     }
 
+    // --- Unsaved-Changes Discard Guard ---
+
     var showDiscardDialog by remember { mutableStateOf(false) }
 
+    // Shared guard for both the top-bar Up button and system Back gesture; disabled while a save is in flight.
     val handleNavigateBack: () -> Unit = {
         if (uiState.hasUnsavedChanges && !uiState.isSaving) {
             showDiscardDialog = true
@@ -198,6 +215,8 @@ fun AddEditCdScreen(
         uiState.isFromLookup -> "Review & Save CD"
         else -> "Add CD Manually"
     }
+
+    // --- Form Layout ---
 
     Scaffold(
         topBar = {
@@ -234,6 +253,7 @@ fun AddEditCdScreen(
         }
 
         val scrollState = rememberScrollState()
+        // Scroll to the top whenever validation fails so the error message and required fields are in view.
         LaunchedEffect(uiState.validationError) {
             if (uiState.validationError != null) {
                 scrollState.animateScrollTo(0)
@@ -274,7 +294,8 @@ fun AddEditCdScreen(
                 )
             }
 
-            // Cover art (tappable to pick & crop square cover) + Primary metadata header
+            // --- Cover Art & Primary Metadata ---
+            // Cover art is tappable to pick and crop a square local cover.
             val localCoverFile = remember(uiState.localCoverFileName) {
                 uiState.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
             }
@@ -332,7 +353,7 @@ fun AddEditCdScreen(
                 }
             }
 
-            // Wishlist toggle
+            // --- Wishlist Toggle ---
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -366,7 +387,7 @@ fun AddEditCdScreen(
                 }
             }
 
-            // Photos & Screenshots Section
+            // --- Photos & Screenshots ---
             SectionCard(title = "Photos & Screenshots (${uiState.photos.size})") {
                 Text(
                     text = "Attach photos of your CD cover, booklet, disc, or screenshots. Tap 'Crop Cover' on any photo to frame a square cover.",
@@ -483,7 +504,8 @@ fun AddEditCdScreen(
                 }
             }
 
-            // My Copy (Rating, Condition, Price & Provenance, Location, Tags, Loan, Notes)
+            // --- My Copy ---
+            // Rating, disc & case conditions, rip status, price/value, provenance, location, tags, loan & notes.
             SectionCard(title = "My Copy") {
                 Text(
                     text = "Rating",
@@ -790,7 +812,7 @@ fun AddEditCdScreen(
                 )
             }
 
-            // Album & Pressing Details
+            // --- Release & Pressing Info ---
             SectionCard(title = "Release & Pressing Info") {
                 OutlinedTextField(
                     value = uiState.barcode,
@@ -929,7 +951,7 @@ fun AddEditCdScreen(
                 )
             }
 
-            // Tracklist Editor
+            // --- Tracklist Editor ---
             SectionCard(title = "Tracklist (${uiState.tracks.size})") {
                 if (uiState.tracks.isEmpty()) {
                     Text(
@@ -1026,6 +1048,8 @@ fun AddEditCdScreen(
         }
         }
     }
+
+    // --- Dialogs & Crop Overlay ---
 
     cropSourceBitmap?.let { bitmap ->
         CoverCropDialog(
@@ -1133,6 +1157,9 @@ fun AddEditCdScreen(
     }
 }
 
+// --- Reusable Form Components ---
+
+/** Rounded tinted container card grouping related sections of the Add/Edit CD form. */
 @Composable
 private fun SectionCard(
     title: String,
@@ -1157,6 +1184,13 @@ private fun SectionCard(
     }
 }
 
+/**
+ * Dialog for adding a new track or editing an existing track's disc number, track number,
+ * duration (`mm:ss`), and title.
+ *
+ * @param showTrackNumberField When `false` (add mode), the track number field is omitted and
+ * [AddEditCdViewModel.addTrack] automatically appends to the selected disc.
+ */
 @Composable
 private fun TrackEditorDialog(
     dialogTitle: String,

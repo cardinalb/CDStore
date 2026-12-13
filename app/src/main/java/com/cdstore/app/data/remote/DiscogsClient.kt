@@ -29,11 +29,15 @@ import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
+// --- Raw Discogs API JSON DTOs ---
+
+/** Response envelope from `GET /database/search`. */
 @Serializable
 private data class DiscogsSearchResponse(
     val results: List<DiscogsSearchItem> = emptyList()
 )
 
+/** Search result entry; Discogs formats [title] as `"Artist - Release Title"`. */
 @Serializable
 private data class DiscogsSearchItem(
     val id: Long = 0L,
@@ -49,6 +53,7 @@ private data class DiscogsSearchItem(
     val coverImage: String? = null
 )
 
+/** Full release payload from `GET /releases/{id}` (with optional `curr_abbr` for [lowestPrice]). */
 @Serializable
 private data class DiscogsReleaseDetail(
     val id: Long = 0L,
@@ -68,24 +73,28 @@ private data class DiscogsReleaseDetail(
     val lowestPrice: Double? = null
 )
 
+/** Artist entry whose [name] may carry a Discogs numeric disambiguation suffix like `" (2)"`. */
 @Serializable
 private data class DiscogsArtist(
     val name: String = "",
     val join: String = ""
 )
 
+/** Label and catalog number entry (`catno` may be the placeholder string `"none"`). */
 @Serializable
 private data class DiscogsLabel(
     val name: String = "",
     val catno: String? = null
 )
 
+/** Physical format descriptor (e.g. `name = "CD"`, `qty = "2"`). */
 @Serializable
 private data class DiscogsFormat(
     val name: String = "",
     val qty: String? = null
 )
 
+/** Tracklist row; [type] distinguishes playable `"track"` entries from `"heading"` or `"index"` rows. */
 @Serializable
 private data class DiscogsTrack(
     val position: String = "",
@@ -95,6 +104,7 @@ private data class DiscogsTrack(
     val duration: String = ""
 )
 
+/** Release image entry (`type` is `"primary"` for the main front cover or `"secondary"`). */
 @Serializable
 private data class DiscogsImage(
     val type: String = "",
@@ -102,28 +112,33 @@ private data class DiscogsImage(
     val uri150: String = ""
 )
 
+/** Single Goldmine-grade price suggestion from `GET /marketplace/price_suggestions/{id}`. */
 @Serializable
 private data class DiscogsPriceSuggestion(
     val currency: String = "USD",
     val value: Double = 0.0
 )
 
+/** Response from `GET /oauth/identity` identifying the token owner's Discogs username. */
 @Serializable
 private data class DiscogsIdentityResponse(
     val username: String = ""
 )
 
+/** User collection folder (`id == 0` is "All", `id == 1` is "Uncategorized", `id > 1` are custom shelves). */
 @Serializable
 private data class DiscogsFolder(
     val id: Long = 0L,
     val name: String = ""
 )
 
+/** Response envelope from `GET /users/{username}/collection/folders`. */
 @Serializable
 private data class DiscogsFoldersResponse(
     val folders: List<DiscogsFolder> = emptyList()
 )
 
+/** Shared pagination header for Discogs collection and wantlist endpoints. */
 @Serializable
 private data class DiscogsPagination(
     val page: Int = 1,
@@ -131,6 +146,7 @@ private data class DiscogsPagination(
     val items: Int = 0
 )
 
+/** Custom/built-in collection note field (`fieldId`: 1 = Media Condition, 2 = Sleeve Condition, 3+ = user notes). */
 @Serializable
 private data class DiscogsNoteField(
     @SerialName("field_id")
@@ -138,6 +154,7 @@ private data class DiscogsNoteField(
     val value: String = ""
 )
 
+/** Embedded release summary returned inside collection and wantlist page items. */
 @Serializable
 private data class DiscogsBasicInfo(
     val id: Long = 0L,
@@ -153,6 +170,7 @@ private data class DiscogsBasicInfo(
     val styles: List<String> = emptyList()
 )
 
+/** Single item inside a user's Discogs collection page. */
 @Serializable
 private data class DiscogsCollectionRelease(
     val id: Long = 0L,
@@ -166,12 +184,14 @@ private data class DiscogsCollectionRelease(
     val notes: List<DiscogsNoteField> = emptyList()
 )
 
+/** Paginated response from `GET /users/{username}/collection/folders/0/releases`. */
 @Serializable
 private data class DiscogsCollectionPage(
     val pagination: DiscogsPagination = DiscogsPagination(),
     val releases: List<DiscogsCollectionRelease> = emptyList()
 )
 
+/** Single entry inside a user's Discogs wantlist page. */
 @Serializable
 private data class DiscogsWantItem(
     val id: Long = 0L,
@@ -183,12 +203,22 @@ private data class DiscogsWantItem(
     val basicInfo: DiscogsBasicInfo = DiscogsBasicInfo()
 )
 
+/** Paginated response from `GET /users/{username}/wants`. */
 @Serializable
 private data class DiscogsWantsPage(
     val pagination: DiscogsPagination = DiscogsPagination(),
     val wants: List<DiscogsWantItem> = emptyList()
 )
 
+// --- Public Valuation Model ---
+
+/**
+ * Market valuation result resolved from Discogs marketplace suggestions or release `lowest_price`.
+ *
+ * @property currencyMismatch `true` when Discogs only returned a price suggestion in the user's
+ *           Discogs account currency rather than the app's requested currency and no converted
+ *           `lowest_price` fallback was available.
+ */
 data class DiscogsValueEstimate(
     val discogsReleaseId: Long,
     val estimatedValue: Double,
@@ -196,11 +226,28 @@ data class DiscogsValueEstimate(
     val currencyMismatch: Boolean = false
 )
 
+/** Internal parsed price suggestion pairing a positive value with its uppercase ISO currency code. */
 private data class SuggestedCurrencyPrice(
     val value: Double,
     val currencyCode: String
 )
 
+/**
+ * Authenticated HTTP client for the Discogs REST API v2.
+ *
+ * Supports barcode/catalog/title search, release details, Goldmine condition-matched
+ * marketplace valuation, and user collection/wantlist sync.
+ *
+ * Key invariants:
+ * - **Authentication:** Every endpoint requires a Discogs Personal Access Token passed as
+ *   `Authorization: Discogs token=<token>`.
+ * - **Rate limiting & retries:** Discogs enforces 60 authenticated requests/min (~1 req/sec).
+ *   Outgoing calls are serialized through a coroutine [Mutex] with a default `1_050L` ms
+ *   spacing, proactively back off when `X-Discogs-Ratelimit-Remaining <= 2`, and retry HTTP
+ *   429 (honoring `Retry-After` up to 15 s), 5xx, and transient [IOException]s up to 3 times.
+ * - **Threading:** All public suspending methods dispatch on [Dispatchers.IO] and propagate
+ *   coroutine cancellation cleanly.
+ */
 class DiscogsClient(
     private val httpClient: OkHttpClient,
     private val baseUrl: String = DEFAULT_BASE_URL,
@@ -216,6 +263,9 @@ class DiscogsClient(
     private val rateLimitMutex = Mutex()
     private var nextAllowedRequestNs: Long = 0L
 
+    // --- Database Search ---
+
+    /** Searches Discogs releases matching the sanitized [rawBarcode] (up to 20 results). */
     suspend fun searchByBarcode(rawBarcode: String, token: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {
@@ -235,6 +285,7 @@ class DiscogsClient(
             }
         }
 
+    /** Searches Discogs releases matching catalog number [catno] (up to 20 results). */
     suspend fun searchByCatalogNumber(catno: String, token: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {
@@ -254,6 +305,7 @@ class DiscogsClient(
             }
         }
 
+    /** Searches Discogs CD releases matching album [title] and/or [artist] (up to 20 results). */
     suspend fun searchByTitleAndArtist(title: String, artist: String, token: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {
@@ -271,6 +323,13 @@ class DiscogsClient(
             }
         }
 
+    // --- Release Details & Condition-Matched Market Valuation ---
+
+    /**
+     * Fetches full release metadata and a condition-matched marketplace price suggestion for
+     * [discogsReleaseId], falling back to Discogs' currency-converted `lowest_price` if the
+     * suggestion currency differs from [targetCurrency].
+     */
     suspend fun getReleaseDetails(
         discogsReleaseId: Long,
         token: String,
@@ -289,6 +348,7 @@ class DiscogsClient(
             }
             val url = urlBuilder.build()
 
+            // Launch both requests concurrently; the rate-limit mutex still paces outgoing HTTP calls safely
             val (detail, priceSuggestion) = coroutineScope {
                 val detailDeferred = async {
                     val body = executeGet(url.toString(), token)
@@ -300,6 +360,7 @@ class DiscogsClient(
                 detailDeferred.await() to priceDeferred.await()
             }
 
+            // Prefer condition-matched suggestion when currency matches; avoid returning a mismatched currency when targetCurrency is specified
             val suggestedValue = when {
                 priceSuggestion != null && (targetCurrency == null ||
                     priceSuggestion.currencyCode.equals(targetCurrency.code, ignoreCase = true)) -> {
@@ -314,6 +375,16 @@ class DiscogsClient(
         }
     }
 
+    /**
+     * Resolves a condition-matched market value estimate from Discogs.
+     *
+     * When [discogsReleaseId] is `null`, attempts to locate the release via [barcode] first
+     * and then [title] + [artist]. If `/marketplace/price_suggestions` returns a different
+     * currency than [targetCurrency], falls back to `/releases/{id}?curr_abbr=` for server-side
+     * conversion, or returns the original suggestion flagged with [DiscogsValueEstimate.currencyMismatch].
+     *
+     * @return `Result.success(null)` if no matching release or marketplace price exists.
+     */
     suspend fun fetchEstimatedValue(
         discogsReleaseId: Long?,
         barcode: String?,
@@ -377,6 +448,7 @@ class DiscogsClient(
         }
     }
 
+    /** Fetches `/releases/{releaseId}` with optional `curr_abbr` to obtain a currency-converted `lowest_price`. */
     private suspend fun fetchLowestPriceInCurrency(
         releaseId: Long,
         token: String,
@@ -392,6 +464,9 @@ class DiscogsClient(
         return detail.lowestPrice?.takeIf { it > 0.0 }
     }
 
+    // --- Account Identity, Collection & Wantlist Sync ---
+
+    /** Resolves the Discogs username associated with [token] via `/oauth/identity`. */
     suspend fun fetchUsername(token: String): Result<String> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             require(token.isNotBlank()) { "Add a Discogs Personal Access Token first." }
@@ -406,6 +481,13 @@ class DiscogsClient(
         }
     }
 
+    /**
+     * Downloads the user's Discogs collection (folder `0` = "All") and optionally their wantlist,
+     * mapping custom Discogs folders (`id > 1`) onto [CdEntity.location].
+     *
+     * Paginates up to [MAX_IMPORT_PAGES] (50 pages × 100 items) per list and reports human-readable
+     * status updates via [onProgress]. Folder lookup errors degrade gracefully to empty locations.
+     */
     suspend fun fetchUserCollectionAndWantlist(
         token: String,
         usernameOverride: String? = null,
@@ -419,6 +501,7 @@ class DiscogsClient(
             val username = usernameOverride?.trim()?.takeIf { it.isNotEmpty() }
                 ?: fetchUsername(token).getOrThrow()
 
+            // Best-effort folder fetch: skip built-in folder IDs 0 ("All") and 1 ("Uncategorized")
             val folderNamesById = try {
                 val folderUrl = baseUrl.toHttpUrl().newBuilder()
                     .addPathSegment("users")
@@ -441,6 +524,7 @@ class DiscogsClient(
             var totalPages = 1
             while (page <= totalPages && page <= MAX_IMPORT_PAGES) {
                 onProgress("Downloading Discogs collection (page $page/$totalPages)...")
+                // Folder 0 is Discogs' virtual "All" folder covering every release across custom folders
                 val url = baseUrl.toHttpUrl().newBuilder()
                     .addPathSegment("users")
                     .addPathSegment(username)
@@ -483,6 +567,10 @@ class DiscogsClient(
         }
     }
 
+    /**
+     * Adds [discogsReleaseId] to the authenticated user's Discogs collection inside folder `1`
+     * ("Uncategorized", Discogs' standard write target).
+     */
     suspend fun pushReleaseToCollection(
         token: String,
         discogsReleaseId: Long,
@@ -504,6 +592,12 @@ class DiscogsClient(
         }
     }
 
+    // --- Response Mapping & Parsing Helpers ---
+
+    /**
+     * Maps a Discogs collection entry to a local [CdWithTracks] (collection pages omit tracklists).
+     * Extracts Discogs' built-in note fields: `1` = Media Condition, `2` = Sleeve Condition, `3+` = custom notes.
+     */
     private fun mapCollectionRelease(entry: DiscogsCollectionRelease, folderLocation: String): CdWithTracks {
         val info = entry.basicInfo
         val mediaGrade = entry.notes.firstOrNull { it.fieldId == 1 }?.value
@@ -525,6 +619,7 @@ class DiscogsClient(
         return CdWithTracks(cd = cd, tracks = emptyList())
     }
 
+    /** Maps a Discogs wantlist entry to a wishlist [CdWithTracks] with unspecified physical grades. */
     private fun mapWantItem(want: DiscogsWantItem): CdWithTracks {
         val info = want.basicInfo
         val cd = mapBasicInfoToCd(
@@ -541,6 +636,7 @@ class DiscogsClient(
         return CdWithTracks(cd = cd, tracks = emptyList())
     }
 
+    /** Shared mapper converting [DiscogsBasicInfo] into a local [CdEntity] for collection/wantlist sync. */
     private fun mapBasicInfoToCd(
         releaseId: Long,
         info: DiscogsBasicInfo,
@@ -582,6 +678,7 @@ class DiscogsClient(
             artist = artist,
             releaseYear = info.year.takeIf { it in 1900..2100 },
             label = firstLabel?.name?.takeIf(String::isNotBlank),
+            // Discogs uses the literal string "none" when a release has no printed catalog number
             catalogNumber = firstLabel?.catno?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) },
             format = formatStr,
             discCount = discCount,
@@ -597,12 +694,14 @@ class DiscogsClient(
         )
     }
 
+    /** Maps Discogs Goldmine grading labels (e.g. `"Very Good Plus (VG+)"`, `"NM"`) to [CdCondition]. */
     private fun parseDiscogsGrade(raw: String?): CdCondition {
         if (raw.isNullOrBlank()) return CdCondition.UNSPECIFIED
         val lower = raw.trim().lowercase()
         return when {
             lower.startsWith("mint") || lower == "m" -> CdCondition.MINT
             lower.startsWith("near mint") || lower.startsWith("nm") -> CdCondition.NEAR_MINT
+            // Check VG+ before generic "very good" so "Very Good Plus (VG+)" isn't downgraded to VG
             lower.contains("vg+") || lower.startsWith("very good plus") -> CdCondition.VERY_GOOD_PLUS
             lower.startsWith("very good") || lower == "vg" -> CdCondition.VERY_GOOD
             lower.startsWith("good") || lower.startsWith("g") -> CdCondition.GOOD
@@ -612,6 +711,7 @@ class DiscogsClient(
         }
     }
 
+    /** Joins Discogs artist entries with their `join` tokens and strips numeric disambiguation suffixes. */
     private fun formatDiscogsArtists(artists: List<DiscogsArtist>): String {
         if (artists.isEmpty()) return "Unknown Artist"
         val sb = StringBuilder()
@@ -625,6 +725,12 @@ class DiscogsClient(
         return sb.toString().trim().ifBlank { "Unknown Artist" }
     }
 
+    /**
+     * Queries `/marketplace/price_suggestions/{discogsReleaseId}` and selects the Goldmine grade
+     * matching [condition] (mapping [CdCondition.UNSPECIFIED] to `VG+` as the mid-market baseline,
+     * with fallbacks to `VG+` or any available grade). Returns `null` on non-cancellation failures
+     * so missing marketplace history never breaks release loading.
+     */
     private suspend fun fetchPriceSuggestionForId(
         discogsReleaseId: Long,
         token: String,
@@ -659,11 +765,17 @@ class DiscogsClient(
         }
     }
 
+    /**
+     * Parses a Discogs `/database/search` payload into [ReleaseSearchCandidate]s, splitting
+     * Discogs' `"Artist - Title"` string, assigning synthetic `"discogs:<id>"` keys, and
+     * prioritizing CD formats at the top of the list.
+     */
     internal fun parseSearchResults(body: String, fallbackBarcode: String): List<ReleaseSearchCandidate> {
         val parsed = json.decodeFromString<DiscogsSearchResponse>(body)
         return parsed.results
             .filter { it.id > 0L }
             .map { item ->
+                // Discogs search titles conventionally combine artist and release with " - "
                 val splitIdx = item.title.indexOf(" - ")
                 val artist = if (splitIdx > 0) stripDisambiguation(item.title.substring(0, splitIdx)) else "Unknown Artist"
                 val albumTitle = if (splitIdx > 0) item.title.substring(splitIdx + 3).trim() else item.title
@@ -693,6 +805,7 @@ class DiscogsClient(
             .sortedByDescending { it.format.contains("CD", ignoreCase = true) }
     }
 
+    /** Converts a full [DiscogsReleaseDetail] into [CdLookupDetails], skipping non-track section headings. */
     private fun mapReleaseDetail(
         detail: DiscogsReleaseDetail,
         fallbackBarcode: String,
@@ -721,6 +834,7 @@ class DiscogsClient(
         val tracks = mutableListOf<TrackDraft>()
         var fallbackCounter = 1
         for (t in detail.tracklist) {
+            // Skip Discogs structural entries like "heading" (disc titles) or "index" (medley groupings)
             if (!t.type.equals("track", ignoreCase = true) && t.type.isNotBlank()) continue
             if (t.title.isBlank()) continue
             val (disc, num) = parseDiscogsTrackPosition(t.position, fallbackCounter)
@@ -758,6 +872,12 @@ class DiscogsClient(
         )
     }
 
+    /**
+     * Parses Discogs track positions into `(discNumber, trackNumber)` pairs.
+     *
+     * Handles multi-disc notations (`"1-03"`, `"2.5"`, `"CD2-1"`, `"Disc1-4"`) and plain
+     * integers (`"7"`), falling back to `(1, fallbackNum)` for non-numeric positions like `"A1"`.
+     */
     private fun parseDiscogsTrackPosition(position: String, fallbackNum: Int): Pair<Int, Int> {
         val clean = position.trim()
         val multiDisc = MULTI_DISC_POSITION_REGEX.matchEntire(clean)
@@ -770,12 +890,17 @@ class DiscogsClient(
         return 1 to (simpleNum ?: fallbackNum)
     }
 
+    /** Removes Discogs' trailing numeric artist disambiguation suffix (e.g. `"Nirvana (2)"` -> `"Nirvana"`). */
     private fun stripDisambiguation(name: String): String {
         return name.replace(DISAMBIGUATION_REGEX, "").trim()
     }
 
+    // --- HTTP Transport, Rate Limiting & Retry Logic ---
+
+    /** Sentinel exception used to exit the retry loop immediately on non-retryable 4xx responses. */
     private class NonRetryableDiscogsException(message: String) : IOException(message)
 
+    /** Issues an authenticated JSON `GET` request through [executeWithRateLimitAndRetry]. */
     private suspend fun executeGet(url: String, token: String): String {
         val request = Request.Builder()
             .url(url)
@@ -787,6 +912,7 @@ class DiscogsClient(
         return executeWithRateLimitAndRetry(request, isPost = false)
     }
 
+    /** Issues an authenticated JSON `POST` request through [executeWithRateLimitAndRetry]. */
     private suspend fun executePost(url: String, token: String, jsonBody: String): String {
         val request = Request.Builder()
             .url(url)
@@ -798,6 +924,14 @@ class DiscogsClient(
         return executeWithRateLimitAndRetry(request, isPost = true)
     }
 
+    /**
+     * Executes [request] under Discogs rate-limit pacing with up to [MAX_ATTEMPTS] attempts.
+     *
+     * - Fails fast on HTTP 401, 403, 404, and other non-429 4xx responses with actionable messages.
+     * - Retries HTTP 429 (honoring `Retry-After` clamped to `[1.5 s, 15 s]`), 5xx, and transient [IOException]s.
+     * - Proactively inserts a [LOW_QUOTA_BACKOFF_MS] cooldown when `X-Discogs-Ratelimit-Remaining <= 2`
+     *   to avoid tripping 429 during multi-page imports or concurrent detail/price fetches.
+     */
     private suspend fun executeWithRateLimitAndRetry(request: Request, isPost: Boolean): String {
         var attempt = 0
         var lastException: Exception? = null
@@ -850,6 +984,7 @@ class DiscogsClient(
                 }
                 when (outcome) {
                     is AttemptOutcome.Success -> {
+                        // Proactively cool down before exhausting the 60 req/min rolling window
                         if (outcome.remaining != null && outcome.remaining <= 2) {
                             recordBackoff(LOW_QUOTA_BACKOFF_MS)
                         }
@@ -878,11 +1013,16 @@ class DiscogsClient(
         throw lastException ?: IOException("Discogs request failed")
     }
 
+    /** Classification of a single HTTP attempt inside [executeWithRateLimitAndRetry]. */
     private sealed interface AttemptOutcome {
         data class Success(val body: String, val remaining: Int?) : AttemptOutcome
         data class Retry(val exception: IOException, val backoffMs: Long) : AttemptOutcome
     }
 
+    /**
+     * Pushes [nextAllowedRequestNs] forward monotonically for retries and low-quota cooldowns.
+     * Capped at 25 ms when rate limiting is disabled (unit tests).
+     */
     private suspend fun recordBackoff(backoffMs: Long) {
         val scaled = if (minRequestIntervalMs <= 0L) backoffMs.coerceAtMost(25L) else backoffMs
         rateLimitMutex.withLock {
@@ -893,11 +1033,16 @@ class DiscogsClient(
         }
     }
 
+    /**
+     * Serializes outgoing requests through [rateLimitMutex] using monotonic [System.nanoTime]
+     * so concurrent requests stay paced at [minRequestIntervalMs].
+     */
     private suspend fun awaitRateLimitSlot() {
         rateLimitMutex.withLock {
             val nowNs = System.nanoTime()
             if (nextAllowedRequestNs > nowNs) {
                 val waitMs = TimeUnit.NANOSECONDS.toMillis(nextAllowedRequestNs - nowNs).coerceAtLeast(1L)
+                // Delay intentionally runs under the lock to queue concurrent callers sequentially
                 delay(waitMs)
             }
             if (minRequestIntervalMs > 0L) {
@@ -908,11 +1053,14 @@ class DiscogsClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://api.discogs.com/"
+        // Safety cap (50 × 100 = 5,000 items) preventing runaway pagination loops during import
         private const val MAX_IMPORT_PAGES = 50
         private const val MAX_ATTEMPTS = 3
         private const val MAX_RETRY_AFTER_MS = 15_000L
         private const val LOW_QUOTA_BACKOFF_MS = 2_500L
+        // Matches multi-disc track positions such as "1-03", "2.5", "CD2-1", or "Disc1-4"
         private val MULTI_DISC_POSITION_REGEX = Regex("^(?:CD|Disc)?(\\d+)[.-](\\d+)$", RegexOption.IGNORE_CASE)
+        // Matches Discogs' trailing artist disambiguation number, e.g. " (2)"
         private val DISAMBIGUATION_REGEX = Regex("\\s+\\(\\d+\\)$")
     }
 }

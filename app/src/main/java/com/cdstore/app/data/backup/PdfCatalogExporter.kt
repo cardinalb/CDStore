@@ -22,9 +22,20 @@ import com.cdstore.app.util.PriceUtils
 import java.io.OutputStream
 import java.time.LocalDate
 
+/**
+ * Generates an A4 (595×842 pt) printable PDF catalog & insurance report for owned CDs using
+ * Android's built-in [PdfDocument] API.
+ *
+ * Layout & pagination:
+ * - Page 1 opens with a dark navy summary banner showing date, total CDs, total discs, total paid,
+ *   and total estimated value; subsequent pages use a compact continuation header so more rows fit.
+ * - Owned CDs (excluding wishlist items) are sorted case-insensitively by artist then title and
+ *   drawn into fixed [ROW_HEIGHT] (60 pt) rows with a 44×44 pt cover thumbnail, 3 metadata lines,
+ *   and right-aligned Paid/Est. currency amounts.
+ */
 object PdfCatalogExporter {
 
-    private const val PAGE_WIDTH = 595 // A4 points
+    private const val PAGE_WIDTH = 595 // A4 points (72 dpi)
     private const val PAGE_HEIGHT = 842
     private const val MARGIN = 36f
     private const val ROW_HEIGHT = 60f
@@ -33,6 +44,13 @@ object PdfCatalogExporter {
     private val CD_SORT_COMPARATOR = compareBy<CdEntity, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
         .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
 
+    // --- Public Export Entry Points ---
+
+    /**
+     * Convenience wrapper over [exportCatalogPdfFromEntities] accepting [CdWithTracks] items.
+     *
+     * @return The number of owned CDs written to the PDF.
+     */
     fun exportCatalogPdf(
         items: List<CdWithTracks>,
         mediaStorage: MediaStorage,
@@ -40,6 +58,13 @@ object PdfCatalogExporter {
         currency: AppCurrency = PriceUtils.getDefaultCurrency()
     ): Int = exportCatalogPdfFromEntities(items.map { it.cd }, mediaStorage, outputStream, currency)
 
+    /**
+     * Renders all non-wishlist CDs in [cds] to a multi-page A4 PDF written to [outputStream].
+     * Always emits at least 1 page (showing an empty-collection notice when [cds] has no owned items)
+     * and closes the underlying [PdfDocument] even if writing fails.
+     *
+     * @return The number of owned CDs included in the report.
+     */
     fun exportCatalogPdfFromEntities(
         cds: List<CdEntity>,
         mediaStorage: MediaStorage,
@@ -120,9 +145,10 @@ object PdfCatalogExporter {
         val totalEstValue = if (hasEst) totalEstSum else null
         val today = LocalDate.now().toString()
 
+        // Precompute exact page count upfront so every page footer can display "Page X of Y".
         val firstPageStartY = 124f
         val nextPageStartY = 56f
-        val maxY = PAGE_HEIGHT - 44f
+        val maxY = PAGE_HEIGHT - 44f // Reserve space above the bottom page-number footer.
 
         val rowsOnFirstPage = ((maxY - firstPageStartY) / ROW_HEIGHT).toInt().coerceAtLeast(1)
         val rowsOnNextPages = ((maxY - nextPageStartY) / ROW_HEIGHT).toInt().coerceAtLeast(1)
@@ -130,9 +156,11 @@ object PdfCatalogExporter {
         val totalPages = if (owned.isEmpty() || owned.size <= rowsOnFirstPage) {
             1
         } else {
+            // Ceiling division over remaining items beyond page 1.
             1 + ((owned.size - rowsOnFirstPage + rowsOnNextPages - 1) / rowsOnNextPages)
         }
 
+        // Reuse Rect instances across all rows to avoid per-row allocations during rendering.
         val srcRect = Rect()
         val thumbRect = RectF()
         var itemIndex = 0
@@ -211,6 +239,13 @@ object PdfCatalogExporter {
         return owned.size
     }
 
+    // --- Row Rendering & Thumbnail Helpers ---
+
+    /**
+     * Draws a single fixed-height CD entry at [topY]: cover thumbnail (or gray placeholder),
+     * 3 left-aligned text lines (title/year, artist/format/condition/rip, catalog/shelf/loan),
+     * right-aligned Paid & Estimated Value column (115 pt reserved), and a bottom divider.
+     */
     private fun drawCdRow(
         canvas: Canvas,
         cd: CdEntity,
@@ -241,6 +276,7 @@ object PdfCatalogExporter {
 
         val textX = MARGIN + THUMB_SIZE + 12f
         val rightEdge = PAGE_WIDTH - MARGIN
+        // Reserve 115 pt on the right edge for the right-aligned Paid / Est. price column.
         val maxTextWidth = rightEdge - textX - 115f
 
         val titleLine = if (cd.releaseYear != null) "${cd.title} (${cd.releaseYear})" else cd.title
@@ -290,6 +326,11 @@ object PdfCatalogExporter {
         canvas.drawLine(MARGIN, topY + ROW_HEIGHT - 2f, rightEdge, topY + ROW_HEIGHT - 2f, dividerPaint)
     }
 
+    /**
+     * Decodes a CD's local cover art subsampled to ≤180 px per side (sufficient for crisp 44 pt
+     * print rendering without bloating PDF size or memory). Falls back to [MediaStorage.readBytes]
+     * when the storage implementation is non-file-backed (e.g., in-memory test fakes).
+     */
     private fun decodeThumb(localCoverFileName: String?, mediaStorage: MediaStorage): Bitmap? {
         if (localCoverFileName.isNullOrBlank()) return null
         return try {
@@ -327,6 +368,7 @@ object PdfCatalogExporter {
         }
     }
 
+    /** Truncates [text] with a trailing ellipsis so its measured width stays within [maxWidth] pt. */
     private fun truncateText(text: String, paint: Paint, maxWidth: Float): String {
         if (text.isEmpty() || paint.measureText(text) <= maxWidth) return text
         val ellipsisWidth = paint.measureText("…")

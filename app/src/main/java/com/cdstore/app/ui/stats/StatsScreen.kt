@@ -73,6 +73,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+/**
+ * Typed filter actions emitted when the user taps a KPI tile or breakdown bar on [StatsScreen]
+ * to jump back to [com.cdstore.app.ui.collection.CollectionScreen] pre-filtered to that facet.
+ */
 sealed interface StatsDrillDown {
     data object Wishlist : StatsDrillDown
     data object LoanedOut : StatsDrillDown
@@ -85,6 +89,11 @@ sealed interface StatsDrillDown {
     data class Decade(val decadeStart: Int) : StatsDrillDown
 }
 
+/**
+ * Collection analytics dashboard displaying library KPIs, a shareable 3×3 album cover collage
+ * generator, spend vs. estimated value summary, historical value chart, tappable drill-down
+ * breakdown bar charts, and the top-5 most played CDs.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun StatsScreen(
@@ -103,6 +112,10 @@ fun StatsScreen(
     val context = LocalContext.current
     val currency = LocalAppCurrency.current
 
+    // --- Collage Share Side Effect ---
+
+    // Consume the one-shot FileProvider URI before launching the Android share sheet so
+    // configuration changes or returning from the chooser never re-open the share dialog.
     LaunchedEffect(pendingCollageUri) {
         val uri = pendingCollageUri ?: return@LaunchedEffect
         viewModel.consumePendingCollage()
@@ -115,6 +128,7 @@ fun StatsScreen(
         try {
             context.startActivity(Intent.createChooser(intent, "Share 3×3 CD Collage"))
         } catch (_: ActivityNotFoundException) {
+            // Gracefully ignore devices/emulators with no image share targets installed.
         }
     }
 
@@ -155,6 +169,7 @@ fun StatsScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+            // --- Empty State ---
             if (stats.ownedCount == 0 && stats.wishlistCount == 0) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -185,6 +200,7 @@ fun StatsScreen(
                 return@Column
             }
 
+            // --- KPI Summary Rows ---
             // KPI Row 1
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -236,7 +252,7 @@ fun StatsScreen(
                 KpiCard("Streak", "${stats.listeningStreakDays}d", Modifier.weight(1f))
             }
 
-            // Shareable 3x3 Album Cover Collage Card
+            // --- Shareable 3×3 Album Cover Collage Card ---
             if (stats.ownedCount > 0) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -298,7 +314,7 @@ fun StatsScreen(
                 }
             }
 
-            // Financial / Value Card
+            // --- Financial Summary & Portfolio Value History ---
             if (stats.totalSpent != null || stats.totalEstimatedValue != null) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -345,10 +361,12 @@ fun StatsScreen(
                 }
             }
 
+            // Require at least 2 recorded portfolio snapshots to plot a meaningful trend line.
             if (valueHistory.size >= 2) {
                 ValueHistoryChartCard(snapshots = valueHistory)
             }
 
+            // --- Listening & Collection Breakdown Charts ---
             if (stats.monthlyPlays.any { it.count > 0 }) {
                 BarChartCard("Monthly Listening Activity", stats.monthlyPlays)
             }
@@ -358,6 +376,7 @@ fun StatsScreen(
                     title = "Albums by Decade",
                     bars = stats.byDecade,
                     onBarClick = { bar ->
+                        // Parse display labels like "1990s" back into integer decade start (1990).
                         bar.label.removeSuffix("s").toIntOrNull()?.let { decade ->
                             onDrillDown(StatsDrillDown.Decade(decade))
                         }
@@ -405,6 +424,7 @@ fun StatsScreen(
                 )
             }
 
+            // --- Most Played CDs ---
             if (stats.mostPlayed.isNotEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -475,6 +495,9 @@ fun StatsScreen(
     }
 }
 
+// --- KPI & Metric Row Components ---
+
+/** Summary metric tile; becomes a clickable drill-down card when [onClick] is supplied. */
 @Composable
 private fun KpiCard(
     label: String,
@@ -529,6 +552,7 @@ private fun KpiCardContent(label: String, value: String) {
     }
 }
 
+/** Key-value row used inside the Spend & Collection Value summary card. */
 @Composable
 private fun MetricRow(label: String, value: String) {
     Row(
@@ -548,6 +572,13 @@ private fun MetricRow(label: String, value: String) {
     }
 }
 
+// --- Horizontal Bar Chart Card ---
+
+/**
+ * Card rendering a list of proportional horizontal [StatBar] rows.
+ * When [onBarClick] is non-null, displays a "Tap to filter" hint and turns each bar row into an
+ * accessible drill-down trigger.
+ */
 @Composable
 private fun BarChartCard(
     title: String,
@@ -585,6 +616,7 @@ private fun BarChartCard(
                 }
             }
             bars.forEach { bar ->
+                // Floor bar width at 5% so small non-zero buckets remain visually legible.
                 val fraction = (bar.count.toFloat() / maxCount.toFloat()).coerceIn(0.05f, 1f)
                 val rowModifier = if (onBarClick != null) {
                     Modifier
@@ -644,6 +676,12 @@ private fun BarChartCard(
     }
 }
 
+// --- Portfolio Value History Line Chart ---
+
+/**
+ * Dual-series line chart plotting historical portfolio snapshots (`totalEstimatedValue` vs. `totalSpent`)
+ * on a shared Y-axis scale. Expects [snapshots] to be chronologically ordered with at least 2 entries.
+ */
 @Composable
 private fun ValueHistoryChartCard(snapshots: List<PortfolioSnapshotEntity>) {
     val currency = LocalAppCurrency.current
@@ -741,14 +779,17 @@ private fun ValueHistoryChartCard(snapshots: List<PortfolioSnapshotEntity>) {
                         .height(120.dp)
                         .semantics { contentDescription = chartA11y }
                 ) {
+                    // Guard against zero range when all snapshots have identical spend and value.
                     val range = (maxVal - minVal).coerceAtLeast(1.0)
 
-                    // Horizontal guide lines
+                    // Horizontal guide lines (top, middle, bottom)
                     for (i in 0..2) {
                         val y = size.height * (i / 2f)
                         drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                     }
 
+                    // Projects snapshot indices linearly across X and values onto Y with 8px vertical
+                    // insets so round stroke caps do not clip at the top or bottom canvas edges.
                     fun buildPath(selector: (PortfolioSnapshotEntity) -> Double): Path {
                         val path = Path()
                         snapshots.forEachIndexed { idx, snap ->
@@ -762,6 +803,7 @@ private fun ValueHistoryChartCard(snapshots: List<PortfolioSnapshotEntity>) {
                         return path
                     }
 
+                    // Draw spend line first so the thicker estimated-value line remains foregrounded on overlap.
                     drawPath(buildPath { it.totalSpent }, color = spendColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
                     drawPath(buildPath { it.totalEstimatedValue }, color = lineColor, style = Stroke(width = 5f, cap = StrokeCap.Round))
                 }

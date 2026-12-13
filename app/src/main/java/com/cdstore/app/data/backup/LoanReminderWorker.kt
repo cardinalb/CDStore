@@ -29,6 +29,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
+/**
+ * Daily periodic [CoroutineWorker] that checks for CDs loaned out longer than the user's configured
+ * threshold and posts actionable reminder notifications.
+ *
+ * Notification behavior:
+ * - Deduplicates alerts using a sorted digest of overdue `(id, borrower, loanedDate)` tuples:
+ *   an unchanged overdue set only re-notifies once every 7 days ([REPEAT_REMINDER_INTERVAL_MS]),
+ *   whereas any newly overdue CD triggers an immediate alert.
+ * - Caps individual notifications at [MAX_INDIVIDUAL_NOTIFICATIONS] (5), each with a deep-link to
+ *   the CD detail view and an inline "Mark Returned" action handled by [LoanReturnReceiver]; any
+ *   additional overdue CDs are rolled into a single overflow summary notification.
+ */
 class LoanReminderWorker(
     appContext: Context,
     workerParams: WorkerParameters
@@ -40,6 +52,7 @@ class LoanReminderWorker(
         if (!prefs.isLoanReminderEnabled()) {
             return Result.success()
         }
+        // On Android 13+ (API 33), bail out quietly if runtime notification permission was not granted.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -50,6 +63,7 @@ class LoanReminderWorker(
         val thresholdDays = prefs.getLoanReminderDays()
         val overdue = app.repository.getOverdueLoanedCds(thresholdDays)
         if (overdue.isEmpty()) {
+            // Clear the stored digest so future overdue loans trigger immediately even if the same CD is loaned again.
             prefs.recordLoanNotification("", 0L)
             return Result.success()
         }
@@ -70,6 +84,7 @@ class LoanReminderWorker(
         val manager = NotificationManagerCompat.from(applicationContext)
 
         overdue.take(MAX_INDIVIDUAL_NOTIFICATIONS).forEach { cd ->
+            // Deterministic per-CD ID so repeated reminders update in place rather than stacking.
             val notificationId = NOTIFICATION_ID_BASE + (cd.id % 10_000L).toInt()
 
             val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -91,6 +106,7 @@ class LoanReminderWorker(
             }
             val returnPending = PendingIntent.getBroadcast(
                 applicationContext,
+                // Offset request code so the broadcast PendingIntent never collides with openPending.
                 notificationId + 50_000,
                 returnIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -154,6 +170,7 @@ class LoanReminderWorker(
         private const val REPEAT_REMINDER_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
         private const val UNIQUE_WORK_NAME = "cdstore_loan_reminder_daily"
 
+        /** Ensures the default-importance notification channel for overdue loan alerts exists. */
         fun ensureChannel(context: Context) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -166,6 +183,10 @@ class LoanReminderWorker(
             nm.createNotificationChannel(channel)
         }
 
+        /**
+         * Enables or disables the daily battery-friendly periodic [LoanReminderWorker].
+         * Uses [ExistingPeriodicWorkPolicy.UPDATE] so re-applying settings refreshes constraints cleanly.
+         */
         fun applySchedule(context: Context, enabled: Boolean) {
             val wm = WorkManager.getInstance(context.applicationContext)
             if (!enabled) {
@@ -188,6 +209,12 @@ class LoanReminderWorker(
     }
 }
 
+/**
+ * [BroadcastReceiver] invoked by the "Mark Returned" action button on overdue-loan notifications.
+ *
+ * Uses [goAsync] to clear the CD's loan fields in Room on [Dispatchers.IO] without blocking the
+ * main thread, then dismisses the corresponding notification before calling `finish()`.
+ */
 class LoanReturnReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -197,6 +224,7 @@ class LoanReturnReceiver : BroadcastReceiver() {
         if (cdId <= 0L) return
 
         val app = context.applicationContext as? CdStoreApplication ?: return
+        // Keep the receiver process alive while the Room write runs asynchronously.
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {

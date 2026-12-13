@@ -76,11 +76,21 @@ import com.cdstore.app.R
 import com.cdstore.app.util.UrlSafety
 import kotlinx.coroutines.launch
 
+/**
+ * Searchable, category-filterable viewer for CDStore's own license, third-party open-source
+ * dependency notices, proprietary Google SDK terms, and notices bundled inside Google AARs.
+ *
+ * Uses two-stage lazy asset loading via [OpenSourceLicensesRepository]: the lightweight metadata
+ * index loads on screen entry, while the larger deduplicated license text pool is loaded on demand
+ * the first time the user opens an entry's detail dialog.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun OpenSourceLicensesScreen(
     onNavigateBack: () -> Unit
 ) {
+    // --- State, Lazy Asset Loading & Filtering ---
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -96,6 +106,7 @@ fun OpenSourceLicensesScreen(
     var textsCache by remember { mutableStateOf<Map<String, String>?>(null) }
     var isLoadingTexts by remember { mutableStateOf(false) }
 
+    // Stage 1: Load the compact notices index once when the screen enters composition.
     LaunchedEffect(Unit) {
         try {
             entries = OpenSourceLicensesRepository.loadIndex(context)
@@ -106,12 +117,14 @@ fun OpenSourceLicensesScreen(
         }
     }
 
+    // Stage 2: Defer loading and parsing the full license text pool until an entry is opened.
     LaunchedEffect(selectedEntry) {
         if (selectedEntry != null && textsCache == null && !isLoadingTexts) {
             isLoadingTexts = true
             try {
                 textsCache = OpenSourceLicensesRepository.loadTexts(context)
             } catch (_: Exception) {
+                // Cache an empty map on failure so reopening dialogs does not retry indefinitely.
                 textsCache = emptyMap()
             } finally {
                 isLoadingTexts = false
@@ -129,6 +142,7 @@ fun OpenSourceLicensesScreen(
         OpenSourceLicensesRepository.filterEntries(entries, searchQuery, selectedCategory)
     }
 
+    // Enforce HTTPS-only external links from POM metadata and guard against missing browsers.
     fun openSafeLink(rawUrl: String) {
         val safeUrl = UrlSafety.sanitizeHttpsUrl(rawUrl) ?: return
         try {
@@ -139,6 +153,8 @@ fun OpenSourceLicensesScreen(
             }
         }
     }
+
+    // --- Screen Layout (Search Bar, Category Chips & Notice List) ---
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -271,6 +287,8 @@ fun OpenSourceLicensesScreen(
         }
     }
 
+    // --- Full License Text Dialog ---
+
     val activeEntry = selectedEntry
     if (activeEntry != null) {
         val safeUrl = activeEntry.url?.let { UrlSafety.sanitizeHttpsUrl(it) }
@@ -392,6 +410,12 @@ fun OpenSourceLicensesScreen(
     }
 }
 
+// --- List Item & Badge Components ---
+
+/**
+ * Summary card for a single [LicenseNoticeEntry]. Proprietary Google SDK entries use a distinct
+ * tertiary container tint so non-Apache dependencies stand out from open-source libraries.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LicenseEntryCard(
@@ -468,6 +492,7 @@ private fun LicenseEntryCard(
     }
 }
 
+/** Compact license label pill styled differently for proprietary SDKs vs open-source terms. */
 @Composable
 private fun LicenseBadge(
     label: String,

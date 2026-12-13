@@ -20,11 +20,13 @@ import okhttp3.Request
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/** Cover Art Archive `/release/{mbid}` JSON metadata envelope. */
 @Serializable
 private data class CaaReleaseResponse(
     val images: List<CaaImageItem> = emptyList()
 )
 
+/** Single image record inside [CaaReleaseResponse], including size-keyed thumbnail URLs. */
 @Serializable
 private data class CaaImageItem(
     val front: Boolean = false,
@@ -34,11 +36,30 @@ private data class CaaImageItem(
     val thumbnails: Map<String, String> = emptyMap()
 )
 
+/**
+ * Non-front physical artwork image fetched from Cover Art Archive (e.g. Back Cover,
+ * Disc Art, Booklet, Obi Strip) with a validated HTTPS [imageUrl].
+ */
 data class ExtraCoverArtwork(
     val typeLabel: String,
     val imageUrl: String
 )
 
+/**
+ * HTTP client for the MusicBrainz `ws/2` API and Cover Art Archive (CAA).
+ *
+ * Key invariants:
+ * - **Rate limiting:** Enforces MusicBrainz's 1 req/sec policy via a coroutine [Mutex]
+ *   with a default `1_100L` ms minimum spacing ([minRequestIntervalMs]) between network calls.
+ * - **Disk-cache fast path:** Checks OkHttp's local HTTP cache with [CacheControl.FORCE_CACHE]
+ *   before waiting for a rate-limit slot so fresh cached responses return immediately.
+ * - **Retries & backoff:** Retries HTTP 429/503 (respecting `Retry-After` up to 10 s),
+ *   5xx, and transient [IOException]s up to 3 attempts; fails fast on non-429 4xx errors.
+ * - **User-Agent:** Evaluated dynamically via [userAgentProvider] so contact changes in
+ *   Settings apply immediately. See [defaultOkHttpClient] for optional host allowlisting.
+ * - **Threading:** All public suspending methods dispatch on [Dispatchers.IO] and propagate
+ *   coroutine cancellation cleanly via [executeCancellable].
+ */
 class MusicBrainzClient(
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
@@ -47,6 +68,7 @@ class MusicBrainzClient(
     private val userAgentProvider: () -> String = { DEFAULT_USER_AGENT },
     private val verifyCoverArtFallback: Boolean = true
 ) {
+    /** Convenience constructor accepting a static [userAgent] string (e.g. for tests). */
     constructor(
         httpClient: OkHttpClient = defaultOkHttpClient(),
         baseUrl: String = DEFAULT_BASE_URL,
@@ -65,6 +87,12 @@ class MusicBrainzClient(
     private val rateLimitMutex = Mutex()
     private var nextAllowedRequestNs: Long = 0L
 
+    // --- Release Search & Detail Lookups ---
+
+    /**
+     * Searches MusicBrainz releases matching [rawBarcode], expanding UPC-A/EAN-13
+     * leading-zero variants into a single Lucene `OR` query to use only one rate-limit slot.
+     */
     suspend fun searchByBarcode(rawBarcode: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             val candidates = BarcodeUtils.buildMusicBrainzCandidates(rawBarcode)
@@ -75,6 +103,10 @@ class MusicBrainzClient(
             executeReleaseSearch(luceneQuery)
         }
 
+    /**
+     * Searches MusicBrainz releases by catalog number, querying both the trimmed input
+     * and a compact variant (spaces/hyphens stripped) in one Lucene `OR` query.
+     */
     suspend fun searchByCatalogNumber(rawCatNo: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             val cleaned = rawCatNo.trim()
@@ -87,6 +119,10 @@ class MusicBrainzClient(
             executeReleaseSearch(query)
         }
 
+    /**
+     * Searches MusicBrainz releases by album [title] and/or [artist] using a quoted
+     * Lucene `AND` query. Fails with [IllegalArgumentException] if both inputs are blank.
+     */
     suspend fun searchByTitleAndArtist(title: String, artist: String): Result<List<ReleaseSearchCandidate>> =
         withContext(Dispatchers.IO) {
             val parts = mutableListOf<String>()
@@ -104,12 +140,18 @@ class MusicBrainzClient(
             executeReleaseSearch(parts.joinToString(" AND "))
         }
 
+    /**
+     * Fetches full release metadata (artists, recordings, labels, release-group, and genres)
+     * for [mbid], resolving the release-group Cover Art Archive fallback if the release itself
+     * has no front cover.
+     */
     suspend fun getReleaseDetails(mbid: String, fallbackBarcode: String = ""): Result<CdLookupDetails> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {
                 val url = baseUrl.toHttpUrl().newBuilder()
                     .addPathSegment("release")
                     .addPathSegment(mbid)
+                    // Use addEncodedQueryParameter so '+' separators in MusicBrainz's inc parameter aren't percent-encoded
                     .addEncodedQueryParameter("inc", "artists+recordings+labels+release-groups+genres")
                     .addQueryParameter("fmt", "json")
                     .build()
@@ -121,9 +163,12 @@ class MusicBrainzClient(
             }
         }
 
+    // --- Cover Art Archive ---
+
     /**
      * Queries Cover Art Archive for non-front artwork (Back Cover, Disc/Medium, Booklet, Obi, Spine)
-     * associated with a MusicBrainz release ID.
+     * associated with a MusicBrainz release ID. HTTP 404 is treated as an empty list because many
+     * releases have no archived images.
      */
     suspend fun fetchExtraCoverArt(mbid: String, maxImages: Int = 4): Result<List<ExtraCoverArtwork>> =
         withContext(Dispatchers.IO) {
@@ -144,6 +189,12 @@ class MusicBrainzClient(
             }
         }
 
+    /**
+     * Parses a Cover Art Archive release JSON document into up to [maxImages] non-front
+     * images ordered by sleeve-scan priority (`Back` -> `Medium` -> `Booklet` -> `Tray` -> `Obi` -> `Spine`).
+     * Prefers mid-sized thumbnails (`500` / `large` / `1200`), upgrades legacy `http://` CAA links
+     * to HTTPS, and filters URLs through [UrlSafety.sanitizeHttpsUrl].
+     */
     internal fun parseExtraCoverArtJson(body: String, maxImages: Int = 4): List<ExtraCoverArtwork> {
         val parsed = MusicBrainzParser.json.decodeFromString<CaaReleaseResponse>(body)
         val priorityOrder = listOf("Back", "Medium", "Booklet", "Tray", "Obi", "Spine")
@@ -183,6 +234,7 @@ class MusicBrainzClient(
             .take(maxImages)
     }
 
+    /** Executes a Lucene query against `/ws/2/release` (up to 25 matches). */
     private suspend fun executeReleaseSearch(query: String): Result<List<ReleaseSearchCandidate>> =
         runCatchingCancellable {
             val url = baseUrl.toHttpUrl().newBuilder()
@@ -196,6 +248,11 @@ class MusicBrainzClient(
             MusicBrainzParser.parseSearchResponse(body)
         }
 
+    /**
+     * Returns the release-level cover URL when present; otherwise falls back to the
+     * release-group Cover Art Archive URL, optionally verifying its existence via an
+     * HTTP `HEAD` probe so missing artwork resolves to `null` instead of a broken image.
+     */
     private suspend fun resolveBestCoverArt(details: CdLookupDetails): String? {
         if (!details.primaryCoverArtUrl.isNullOrBlank()) {
             return details.primaryCoverArtUrl
@@ -203,6 +260,7 @@ class MusicBrainzClient(
         val fallback = details.fallbackCoverArtUrl ?: return null
         if (!verifyCoverArtFallback) return fallback
         return try {
+            // CAA redirects HEAD probes to archive.org without counting against the MusicBrainz ws/2 rate limit
             val request = Request.Builder()
                 .url(fallback)
                 .head()
@@ -218,8 +276,15 @@ class MusicBrainzClient(
         }
     }
 
+    // --- Rate Limiting, Cache Fast-Path & Retry Engine ---
+
+    /** Sentinel exception used to abort the retry loop immediately on non-retryable 4xx errors. */
     private class NonRetryableHttpException(message: String) : IOException(message)
 
+    /**
+     * Probes OkHttp's local disk cache using [CacheControl.FORCE_CACHE] (never hits the network).
+     * Returns the cached body on a fresh cache hit, or `null` on miss/error.
+     */
     private suspend fun tryReadDiskCache(url: String): String? {
         if (httpClient.cache == null) return null
         return try {
@@ -240,6 +305,13 @@ class MusicBrainzClient(
         }
     }
 
+    /**
+     * Fetches [url] with disk-cache fast-path, rate-limit pacing, and bounded retries.
+     *
+     * Retries HTTP 429/503 (using `Retry-After` when supplied), 5xx errors, and transient
+     * [IOException]s up to [MAX_ATTEMPTS] times. Throws immediately on 4xx client errors
+     * (unless [treat404AsEmpty] is `true` and the status is 404).
+     */
     private suspend fun executeWithRateLimit(
         url: String,
         treat404AsEmpty: Boolean = false,
@@ -276,6 +348,7 @@ class MusicBrainzClient(
                             throw NonRetryableHttpException("Release not found on $serviceName (HTTP 404)")
                         }
                         response.code == 503 || response.code == 429 -> {
+                            // MusicBrainz typically signals rate-limit throttling with HTTP 503 (and occasionally 429)
                             val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
                             val backoffMs = if (retryAfterSec != null) {
                                 (retryAfterSec * 1_000L).coerceIn(1_000L, MAX_RETRY_AFTER_MS)
@@ -323,11 +396,16 @@ class MusicBrainzClient(
         throw lastException ?: IOException("$serviceName request failed")
     }
 
+    /** Classification of a single HTTP attempt inside [executeWithRateLimit]. */
     private sealed interface HttpAttemptOutcome {
         data class Success(val body: String) : HttpAttemptOutcome
         data class Retry(val exception: IOException, val backoffMs: Long) : HttpAttemptOutcome
     }
 
+    /**
+     * Advances [nextAllowedRequestNs] monotonically so both retries and concurrent callers
+     * pause for [backoffMs]. Capped at 50 ms when rate limiting is disabled (unit tests).
+     */
     private suspend fun recordBackoff(backoffMs: Long) {
         val scaledBackoffMs = if (minRequestIntervalMs <= 0L) backoffMs.coerceAtMost(50L) else backoffMs
         rateLimitMutex.withLock {
@@ -338,11 +416,16 @@ class MusicBrainzClient(
         }
     }
 
+    /**
+     * Serializes outgoing requests through [rateLimitMutex] using monotonic [System.nanoTime]
+     * so wall-clock adjustments cannot violate the [minRequestIntervalMs] spacing.
+     */
     private suspend fun awaitRateLimitSlot() {
         rateLimitMutex.withLock {
             val nowNs = System.nanoTime()
             if (nextAllowedRequestNs > nowNs) {
                 val waitMs = TimeUnit.NANOSECONDS.toMillis(nextAllowedRequestNs - nowNs).coerceAtLeast(1L)
+                // Delay intentionally runs inside the lock so queued callers are spaced one slot apart
                 delay(waitMs)
             }
             if (minRequestIntervalMs > 0L) {
@@ -351,6 +434,7 @@ class MusicBrainzClient(
         }
     }
 
+    /** Escapes backslashes and quotes for embedding user input inside quoted Lucene literals. */
     private fun escapeLucene(value: String): String {
         return value
             .replace("\\", "\\\\")
@@ -366,6 +450,14 @@ class MusicBrainzClient(
         val DEFAULT_USER_AGENT: String
             get() = MusicBrainzUserAgent.format()
 
+        /**
+         * Builds the shared [OkHttpClient] with timeouts, redirect following, optional HTTP
+         * disk [cache], and an optional `User-Agent` interceptor.
+         *
+         * @param userAgentHostFilter Host allowlist controlling which domains receive the
+         *        injected `User-Agent` (prevents sending a user's personal MusicBrainz contact
+         *        string to unrelated third-party image hosts).
+         */
         fun defaultOkHttpClient(
             userAgentProvider: (() -> String)? = null,
             cache: Cache? = null,
@@ -382,6 +474,7 @@ class MusicBrainzClient(
             if (userAgentProvider != null) {
                 builder.addInterceptor { chain ->
                     val original = chain.request()
+                    // Only attach the app User-Agent when no explicit header was set and the host is allowlisted
                     val request = if (original.header("User-Agent") == null &&
                         userAgentHostFilter(original.url.host)
                     ) {

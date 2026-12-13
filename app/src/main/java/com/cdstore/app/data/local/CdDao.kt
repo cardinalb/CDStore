@@ -11,8 +11,24 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+/**
+ * Room Data Access Object for all tables in [CdDatabase] (`cds`, `tracks`, `tracks_fts`,
+ * `cd_photos`, `play_history`, `portfolio_snapshots`, and `pending_scans`).
+ *
+ * Key invariants:
+ * - Queries returning [CdWithTracks] use `@Transaction` because Room executes separate parent and
+ *   child `@Relation` queries and needs a consistent snapshot.
+ * - Deleting rows from `cds` automatically cascades to `tracks`, `cd_photos`, and `play_history`
+ *   via SQLite `ON DELETE CASCADE` foreign keys; callers must check media reference counts before
+ *   deleting image files on disk and reassign `play_history` before deleting merged duplicates.
+ * - Multi-ID operations chunk `IN (:ids)` lists into batches of 500 to stay safely below SQLite's
+ *   `SQLITE_MAX_VARIABLE_NUMBER` bound (999 on older Android SQLite builds).
+ */
 @Dao
 interface CdDao {
+
+    // --- Collection & Detail Reads ---
+
     @Transaction
     @Query("SELECT * FROM cds ORDER BY addedAtEpochMs DESC")
     fun observeAllWithTracks(): Flow<List<CdWithTracks>>
@@ -21,6 +37,10 @@ interface CdDao {
     @Query("SELECT * FROM cds ORDER BY addedAtEpochMs DESC")
     suspend fun getAllWithTracks(): List<CdWithTracks>
 
+    /**
+     * Streams lightweight [CdSummary] rows with a SQL-computed track count so list screens avoid
+     * hydrating full track and photo collections for every album.
+     */
     @Query(
         """
         SELECT cds.*, (SELECT COUNT(*) FROM tracks WHERE tracks.cdId = cds.id) AS trackCount
@@ -36,6 +56,7 @@ interface CdDao {
     @Query("SELECT * FROM cds ORDER BY addedAtEpochMs DESC")
     suspend fun getAllCdsOnly(): List<CdEntity>
 
+    /** Streams aggregate CD, cover-art (local or remote), and attached-photo counts for backup UI. */
     @Query(
         """
         SELECT
@@ -48,21 +69,39 @@ interface CdDao {
     )
     fun observeBackupCounts(): Flow<BackupCountsRow>
 
+    // --- Search, Deduplication & Media Reference Checks ---
+
+    /**
+     * Substring track-title search fallback using SQLite `INSTR` (avoids `LIKE` wildcard escaping
+     * and matches mid-word substrings that FTS4 prefix queries cannot match).
+     *
+     * @param lowerQuery Pre-lowercased search query string.
+     */
     @Query("SELECT DISTINCT cdId FROM tracks WHERE INSTR(LOWER(title), :lowerQuery) > 0")
     suspend fun findCdIdsMatchingTrackTitle(lowerQuery: String): List<Long>
 
+    /**
+     * Fast token/prefix track-title search backed by the `tracks_fts` external-content FTS4 table.
+     * Joins on `tracks.id = tracks_fts.rowid` (which equals `docid` in SQLite FTS4).
+     *
+     * @param ftsQuery Pre-sanitized FTS4 `MATCH` expression (e.g., `"word1* word2*"`).
+     */
     @Query("SELECT DISTINCT t.cdId FROM tracks t JOIN tracks_fts f ON t.id = f.rowid WHERE tracks_fts MATCH :ftsQuery")
     suspend fun findCdIdsMatchingTrackTitleFts(ftsQuery: String): List<Long>
 
+    /** Returns owned (non-wishlist) MusicBrainz release IDs present in [mbids] for search badges. */
     @Query("SELECT DISTINCT musicBrainzReleaseId FROM cds WHERE musicBrainzReleaseId IN (:mbids) AND isWishlist = 0")
     suspend fun findOwnedMusicBrainzIds(mbids: List<String>): List<String>
 
+    /** Loads minimal identity keys for every CD to support fast duplicate checks during imports. */
     @Query("SELECT musicBrainzReleaseId, discogsReleaseId, normalizedBarcode, title, artist FROM cds")
     suspend fun getAllDedupKeys(): List<CdDedupKey>
 
+    /** Counts CDs referencing [fileName] so local cover files are only deleted when unreferenced. */
     @Query("SELECT COUNT(*) FROM cds WHERE localCoverFileName = :fileName")
     suspend fun countByLocalCoverFileName(fileName: String): Int
 
+    /** Counts photo rows referencing [fileName] so photo files are only deleted when unreferenced. */
     @Query("SELECT COUNT(*) FROM cd_photos WHERE fileName = :fileName")
     suspend fun countPhotosByFileName(fileName: String): Int
 
@@ -83,6 +122,8 @@ interface CdDao {
     @Query("SELECT * FROM cds WHERE LOWER(TRIM(title)) = LOWER(TRIM(:title)) AND LOWER(TRIM(artist)) = LOWER(TRIM(:artist)) ORDER BY addedAtEpochMs DESC")
     suspend fun findByTitleAndArtist(title: String, artist: String): List<CdEntity>
 
+    // --- Filter Facets & Distinct Values ---
+
     @Query("SELECT DISTINCT location FROM cds WHERE TRIM(location) != '' ORDER BY location COLLATE NOCASE ASC")
     fun observeDistinctLocations(): Flow<List<String>>
 
@@ -94,6 +135,8 @@ interface CdDao {
 
     @Query("SELECT DISTINCT tags FROM cds WHERE TRIM(tags) != ''")
     fun observeRawTags(): Flow<List<String>>
+
+    // --- Single & Bulk CD Writes ---
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCd(cd: CdEntity): Long
@@ -113,6 +156,10 @@ interface CdDao {
     @Query("DELETE FROM cd_photos WHERE cdId = :cdId")
     suspend fun deletePhotosForCd(cdId: Long)
 
+    /**
+     * Deletes a CD by ID. SQLite `ON DELETE CASCADE` automatically removes its `tracks` (and
+     * `tracks_fts` entries via triggers), `cd_photos`, and `play_history` rows.
+     */
     @Query("DELETE FROM cds WHERE id = :id")
     suspend fun deleteCdById(id: Long)
 
@@ -137,6 +184,7 @@ interface CdDao {
     @Query("UPDATE cds SET location = :location, updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun updateLocation(id: Long, location: String, updatedAt: Long)
 
+    /** Renames a shelf/location case-insensitively across all matching CDs; returns rows updated. */
     @Query("UPDATE cds SET location = :newLocation, updatedAtEpochMs = :updatedAt WHERE LOWER(TRIM(location)) = LOWER(TRIM(:oldLocation))")
     suspend fun renameLocation(oldLocation: String, newLocation: String, updatedAt: Long): Int
 
@@ -168,6 +216,7 @@ interface CdDao {
     @Query("DELETE FROM cds WHERE id IN (:ids)")
     suspend fun deleteCdsByIds(ids: List<Long>)
 
+    /** Returns all owned CDs currently marked as loaned out, oldest loan date first. */
     @Query("SELECT * FROM cds WHERE isWishlist = 0 AND TRIM(loanedTo) != '' ORDER BY loanedDate ASC")
     suspend fun getLoanedOutCds(): List<CdEntity>
 
@@ -190,6 +239,7 @@ interface CdDao {
     @Query("SELECT * FROM play_history WHERE cdId IN (:cdIds) ORDER BY playedAtEpochMs ASC")
     suspend fun getPlayHistoryForCds(cdIds: List<Long>): List<PlayHistoryEntity>
 
+    /** Reassigns play history rows from duplicate CDs to [toCdId] prior to deleting duplicates. */
     @Query("UPDATE play_history SET cdId = :toCdId WHERE cdId IN (:fromCdIds)")
     suspend fun reassignPlayHistory(fromCdIds: List<Long>, toCdId: Long)
 
@@ -199,15 +249,18 @@ interface CdDao {
     @Query("SELECT MAX(playedAtEpochMs) FROM play_history WHERE cdId = :cdId")
     suspend fun getLatestPlayedAtForCd(cdId: Long): Long?
 
+    /** Decrements `playCount` (clamped at 0) and reconciles `lastPlayedEpochMs` after deleting a play entry. */
     @Query("UPDATE cds SET playCount = MAX(0, playCount - 1), lastPlayedEpochMs = :lastPlayed, updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun decrementPlayCount(id: Long, lastPlayed: Long?, updatedAt: Long)
 
+    /** Atomically increments a CD's play counter and inserts a matching [PlayHistoryEntity] row. */
     @Transaction
     suspend fun recordPlayWithHistory(id: Long, playedAt: Long, note: String = "") {
         recordPlay(id, playedAt)
         insertPlayHistory(PlayHistoryEntity(cdId = id, playedAtEpochMs = playedAt, note = note.trim()))
     }
 
+    /** Atomically deletes a play history entry, recomputes the latest remaining timestamp, and decrements `playCount`. */
     @Transaction
     suspend fun deletePlayHistoryAndDecrement(entryId: Long, cdId: Long, updatedAt: Long) {
         deletePlayHistoryById(entryId)
@@ -215,9 +268,11 @@ interface CdDao {
         decrementPlayCount(cdId, latest, updatedAt)
     }
 
+    /** Returns every non-blank local cover filename referenced in `cds` (used by orphan media cleanup). */
     @Query("SELECT localCoverFileName FROM cds WHERE localCoverFileName IS NOT NULL AND localCoverFileName != ''")
     suspend fun getAllReferencedCoverFileNames(): List<String>
 
+    /** Returns every non-blank photo filename referenced in `cd_photos` (used by orphan media cleanup). */
     @Query("SELECT fileName FROM cd_photos WHERE fileName != ''")
     suspend fun getAllReferencedPhotoFileNames(): List<String>
 
@@ -262,7 +317,12 @@ interface CdDao {
     @Query("DELETE FROM pending_scans")
     suspend fun clearAllPendingScans()
 
-    // --- Enrichment helpers ---
+    // --- Enrichment & Targeted Field Updates ---
+
+    /**
+     * Merges enriched remote metadata into a CD row using SQL `COALESCE` so any `null` parameter
+     * preserves the existing local value instead of overwriting user-curated fields.
+     */
     @Query("UPDATE cds SET genre = COALESCE(:genre, genre), label = COALESCE(:label, label), catalogNumber = COALESCE(:catalogNumber, catalogNumber), releaseYear = COALESCE(:releaseYear, releaseYear), releaseDate = COALESCE(:releaseDate, releaseDate), country = COALESCE(:country, country), coverArtUrl = COALESCE(:coverArtUrl, coverArtUrl), musicBrainzReleaseId = COALESCE(:mbid, musicBrainzReleaseId), updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun updateEnrichedMetadata(
         id: Long,
@@ -295,6 +355,7 @@ interface CdDao {
     @Query("UPDATE cds SET purchaseDate = :purchaseDate, purchaseStore = :purchaseStore, updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun updatePurchaseDetails(id: Long, purchaseDate: String?, purchaseStore: String, updatedAt: Long)
 
+    /** Updates estimated market value while preserving an existing `discogsReleaseId` when `null`. */
     @Query("UPDATE cds SET estimatedValue = :estimatedValue, discogsReleaseId = COALESCE(:discogsReleaseId, discogsReleaseId), updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun updateEstimatedValue(id: Long, estimatedValue: Double?, discogsReleaseId: Long?, updatedAt: Long)
 
@@ -307,6 +368,7 @@ interface CdDao {
     @Query("UPDATE cds SET playCount = playCount + 1, lastPlayedEpochMs = :playedAt, updatedAtEpochMs = :playedAt WHERE id = :id")
     suspend fun recordPlay(id: Long, playedAt: Long)
 
+    /** Promotes a wishlist item into the owned collection with initial condition and purchase details. */
     @Query("UPDATE cds SET isWishlist = 0, condition = :condition, purchasePrice = :purchasePrice, purchaseDate = :purchaseDate, location = :location, updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun moveWishlistToCollection(
         id: Long,
@@ -320,6 +382,8 @@ interface CdDao {
     @Query("UPDATE cds SET localCoverFileName = :fileName, updatedAtEpochMs = :updatedAt WHERE id = :id")
     suspend fun updateLocalCoverFileName(id: Long, fileName: String?, updatedAt: Long)
 
+    // --- Atomic Multi-Table Transactions ---
+
     @Transaction
     suspend fun updateLocalCoverFileNames(updates: List<Pair<Long, String>>, updatedAt: Long) {
         for ((cdId, fileName) in updates) {
@@ -327,6 +391,10 @@ interface CdDao {
         }
     }
 
+    /**
+     * Inserts a CD together with its tracks and photos in one transaction, resetting child primary
+     * keys to `0L` and stamping the newly generated `cdId`.
+     */
     @Transaction
     suspend fun insertCdWithTracksAndPhotos(
         cd: CdEntity,
@@ -343,6 +411,11 @@ interface CdDao {
         return insertedId
     }
 
+    /**
+     * Bulk-inserts CDs alongside their tracks, photos, and optional play history (keyed by item
+     * index in [items]) inside a single transaction for backup restores, CSV/Discogs imports, and
+     * undo-delete restoration.
+     */
     @Transaction
     suspend fun insertBatchWithTracksAndPhotos(
         items: List<CdWithTracks>,
@@ -370,10 +443,15 @@ interface CdDao {
         }
     }
 
+    /**
+     * Captures a full undo snapshot (CDs, tracks, photos, and play history) and deletes [uniqueIds]
+     * atomically. Chunks `IN` queries to 500 IDs to stay under SQLite's bind-variable limit.
+     */
     @Transaction
     suspend fun snapshotAndDeleteCdsTransaction(uniqueIds: List<Long>): Pair<List<CdWithTracks>, List<PlayHistoryEntity>> {
         val items = mutableListOf<CdWithTracks>()
         val history = mutableListOf<PlayHistoryEntity>()
+        // Chunking at 500 avoids exceeding SQLITE_MAX_VARIABLE_NUMBER (999 on older Android builds).
         for (chunk in uniqueIds.chunked(500)) {
             items.addAll(getAllWithTracksByIds(chunk))
             history.addAll(getPlayHistoryForCds(chunk))
@@ -382,6 +460,10 @@ interface CdDao {
         return items to history
     }
 
+    /**
+     * Merges duplicate CDs into [primaryId] atomically: migrates listening history first, updates
+     * the surviving CD (and optionally its tracks/photos), then deletes [removedIds].
+     */
     @Transaction
     suspend fun mergeDuplicateCdsTransaction(
         primaryId: Long,
@@ -392,6 +474,7 @@ interface CdDao {
         updateTracks: Boolean,
         updatePhotos: Boolean
     ) {
+        // Reassign play_history BEFORE deleting duplicates; otherwise ON DELETE CASCADE wipes it.
         for (chunk in removedIds.chunked(500)) {
             reassignPlayHistory(chunk, primaryId)
         }
@@ -407,6 +490,10 @@ interface CdDao {
         }
     }
 
+    /**
+     * Updates a CD row and, when requested via [updateTracks] / [updatePhotos], replaces its child
+     * tracklist and/or photo rows in a single transaction.
+     */
     @Transaction
     suspend fun updateCdWithTracksAndPhotos(
         cd: CdEntity,

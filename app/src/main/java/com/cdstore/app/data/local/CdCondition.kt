@@ -4,7 +4,13 @@
 package com.cdstore.app.data.local
 
 /**
- * Standard physical media grading scale (Goldmine / Discogs style).
+ * Standard physical media grading scale modeled on the Goldmine / Discogs convention.
+ *
+ * Used for both disc (`condition`) and packaging/jewel-case (`sleeveCondition`) grades and
+ * persisted in Room via [Converters] using the stable enum [name].
+ *
+ * @property shortLabel Compact abbreviation displayed in badges and lists (e.g., `"VG+"`).
+ * @property displayLabel Full human-readable label used in forms and exports.
  */
 enum class CdCondition(val shortLabel: String, val displayLabel: String) {
     MINT("M", "Mint (M)"),
@@ -17,6 +23,14 @@ enum class CdCondition(val shortLabel: String, val displayLabel: String) {
     UNSPECIFIED("—", "Unspecified");
 
     companion object {
+        /**
+         * Parses a Goldmine/Discogs grade from Room values, CSV imports, or Discogs exports.
+         *
+         * Attempts exact case-insensitive matches against enum [name], [shortLabel], and
+         * [displayLabel] first, then falls back to prefix/alias heuristics (e.g., `"M-"` ->
+         * [NEAR_MINT], `"G+"` -> [GOOD], `"Near Mint (NM or M-)"` -> [NEAR_MINT]). Unrecognized
+         * or blank inputs safely map to [UNSPECIFIED].
+         */
         fun fromString(raw: String?): CdCondition {
             if (raw.isNullOrBlank()) return UNSPECIFIED
             val trimmed = raw.trim()
@@ -27,6 +41,8 @@ enum class CdCondition(val shortLabel: String, val displayLabel: String) {
             }?.let { return it }
 
             val lower = trimmed.lowercase()
+            // Order matters: check "very good plus" / "vg+" before "very good" so VG+ isn't
+            // prematurely matched as VG, and check "near mint" / "m-" distinctly from "mint".
             return when {
                 lower.startsWith("mint") || lower == "m" -> MINT
                 lower.startsWith("near mint") || lower.startsWith("nm") || lower == "m-" -> NEAR_MINT

@@ -35,6 +35,8 @@ android {
         versionCode = 4
         versionName = "1.2.0"
 
+        // MusicBrainz requires an app + maintainer contact in the User-Agent header.
+        // Resolution order: -Pmusicbrainz.contact -> local.properties -> project default URL.
         val localProps = Properties().apply {
             val file = rootProject.file("local.properties")
             if (file.isFile) {
@@ -52,6 +54,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // --- Release Signing (CI Environment Variables -> local.properties Fallback) ---
+    // Signing is optional so contributors without a release keystore can still run release builds.
     val localSigningProps = Properties().apply {
         val file = rootProject.file("local.properties")
         if (file.isFile) {
@@ -83,6 +87,9 @@ android {
         }
     }
 
+    // --- ABI Splits vs Android App Bundle (AAB) ---
+    // AGP disallows ABI splits when building App Bundles (Play Console splits AABs automatically),
+    // so disable splits whenever a `bundle*` task is requested and emit per-ABI + universal APKs otherwise.
     val isBuildingBundle = gradle.startParameter.taskNames.any {
         it.contains("bundle", ignoreCase = true)
     }
@@ -126,22 +133,26 @@ android {
 
     packaging {
         resources {
+            // Strip duplicate license files from transitive JARs; full notices are bundled via GenerateThirdPartyLicensesTask.
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
 }
 
+// Export versioned Room SQLite JSON schemas into app/schemas/ for migration verification and history.
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
+    // AndroidX Core & Lifecycle
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
 
+    // Jetpack Compose, Material 3 & Navigation
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
@@ -150,10 +161,12 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
 
+    // Room SQLite (FTS4) & KSP Compiler
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
+    // CameraX, On-Device ML Kit Scanning & WorkManager Background Jobs
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
@@ -162,6 +175,7 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.androidx.work.runtime.ktx)
 
+    // Networking, Serialization, Image Loading, Play Services Drive Auth & EXIF
     implementation(libs.okhttp)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
@@ -169,6 +183,7 @@ dependencies {
     implementation(libs.play.services.auth)
     implementation(libs.androidx.exifinterface)
 
+    // Unit & Instrumentation Tests
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
@@ -181,20 +196,36 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
 
+// --- Build-Time Third-Party License & Notice Generator ---
+
+/**
+ * Gradle task that inspects `releaseRuntimeClasspath` POMs and `.aar`/`.jar` archives at build
+ * time and generates two deduplicated APK assets consumed by `OpenSourceLicensesRepository`:
+ *
+ * - `licenses/notices_index.json`: metadata for CDStore's own LICENSE/NOTICE (`APP`), runtime
+ *   open-source libraries (`OPEN_SOURCE`), proprietary Google SDKs (`PROPRIETARY_SDK`), and
+ *   open-source notices bundled inside Google AARs (`SDK_BUNDLED`).
+ * - `licenses/license_texts.json`: content-addressed map (`sha256Short -> fullText`) so shared
+ *   license bodies (such as Apache 2.0) are stored once instead of repeated per dependency.
+ */
 abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
 
+    /** Root repository `LICENSE` file (Apache 2.0), used both for CDStore and as the canonical fallback text. */
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val licenseFile: RegularFileProperty
 
+    /** Root repository `NOTICE` file included under the `APP` category. */
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val noticeFile: RegularFileProperty
 
+    /** Version catalog tracked as an input so dependency upgrades invalidate cached task outputs. */
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val versionCatalogFile: RegularFileProperty
 
+    /** Generated assets root wired into each Android variant via `variant.sources.assets`. */
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
@@ -229,6 +260,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
             mkdirs()
         }
 
+        // Content-addressed pool keyed by truncated SHA-256 so identical license texts are stored once.
         val textPool = linkedMapOf<String, String>()
         fun addText(raw: String): String {
             val normalized = raw
@@ -247,12 +279,14 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         val noticeText = noticeFile.get().asFile.readText(Charsets.UTF_8)
         val noticeTextId = addText(noticeText)
 
+        // Inspect releaseRuntimeClasspath only (excludes test/debug-only tooling) sorted deterministically.
         val runtimeConfig = project.configurations.getByName("releaseRuntimeClasspath")
         val resolvedComponents = runtimeConfig.incoming.resolutionResult.allComponents
             .mapNotNull { it.id as? ModuleComponentIdentifier }
             .distinctBy { "${it.group}:${it.module}:${it.version}" }
             .sortedWith(compareBy({ it.group }, { it.module }, { it.version }))
 
+        // Prefer cached POMs in Gradle's local module store before creating a detached @pom download config.
         val gradleCacheModulesDir = File(project.gradle.gradleUserHomeDir, "caches/modules-2/files-2.1")
         val pomFilesByCoord = mutableMapOf<String, File>()
         fun findCachedPom(group: String, module: String, version: String): File? {
@@ -312,6 +346,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
             resolvePoms(parentsNeeded)
         }
 
+        // Walk up to 4 parent POM links to find inherited <licenses> (guards against cyclic parent refs).
         fun effectiveLicenses(coord: String, depth: Int = 0): List<PomLicenseInfo> {
             if (depth > 4) return emptyList()
             val parsed = parsePomIfPresent(coord) ?: return emptyList()
@@ -401,7 +436,8 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
             """.trimIndent()
         )
 
-        // Collect bundled third_party_licenses from Google AARs
+        // Collect bundled third_party_licenses from Google AARs.
+        // Google SDK AARs store a byte-offset index (third_party_licenses.json) pointing into third_party_licenses.txt.
         val bundledSdkLicenses = sortedMapOf<String, LinkedHashSet<String>>()
         val bundledSdkSources = sortedMapOf<String, LinkedHashSet<String>>()
         var libyuvTextId: String? = null
@@ -479,6 +515,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
                                 if (ze.isDirectory) continue
                                 val name = ze.name
                                 val low = name.lowercase()
+                                // OkHttp embeds the Mozilla Public Suffix List (MPL 2.0) alongside its own Apache license.
                                 if (name == "okhttp3/internal/publicsuffix/NOTICE") {
                                     val pslNotice = zf.getInputStream(ze).bufferedReader(Charsets.UTF_8).readText()
                                     textIds += addText(pslNotice)
@@ -495,6 +532,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
                         }
                     }
                 }
+                // Prepend canonical Apache 2.0 text when declared in the POM without an embedded copy in the archive.
                 val hasApacheTextAlready = textIds.any { id ->
                     val body = textPool[id].orEmpty()
                     body.contains("Apache License") && body.contains("Version 2.0, January 2004")
@@ -505,6 +543,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
                     textIds.clear()
                     textIds.addAll(ordered)
                 }
+                // CameraX bundles native libyuv (BSD 3-Clause); reuse extracted text if available, else embed notice.
                 if (comp.group == "androidx.camera" && comp.module == "camera-core") {
                     val bsdText = libyuvTextId ?: addText(
                         """
@@ -559,6 +598,10 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         textsFile.writeText(serializeTextMapJson(textPool), Charsets.UTF_8)
     }
 
+    /**
+     * Parses a Maven `.pom` XML file with XXE/DOCTYPE disabled, extracting display name, URL,
+     * declared `<licenses>`, and `<parent>` coordinates while ignoring unresolved `${...}` placeholders.
+     */
     private fun parsePom(file: File): PomParseResult {
         return runCatching {
             val dbf = DocumentBuilderFactory.newInstance().apply {
@@ -623,6 +666,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         }
     }
 
+    /** Normalizes common Apache 2.0 title variations from Maven POMs into one consistent badge label. */
     private fun normalizeLicenseName(raw: String): String {
         val clean = raw.trim()
         return when {
@@ -633,11 +677,13 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         }
     }
 
+    /** Returns a 12-character hex SHA-256 prefix (48 bits) used as a compact key in `license_texts.json`. */
     private fun sha256Short(text: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         return bytes.take(6).joinToString("") { "%02x".format(it) }
     }
 
+    /** Minimal RFC 8259 string escaper so the Gradle buildscript needs no external JSON library. */
     private fun jsonEscape(value: String): String {
         val sb = StringBuilder(value.length + 16)
         sb.append('"')
@@ -661,6 +707,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         return sb.toString()
     }
 
+    /** Serializes `notices_index.json`, omitting null optional fields to keep the index asset compact. */
     private fun serializeIndexJson(entries: List<NoticeEntry>): String {
         val sb = StringBuilder(entries.size * 180)
         sb.append("{\"entries\":[")
@@ -679,6 +726,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
         return sb.toString()
     }
 
+    /** Serializes `license_texts.json` sorted by hash key for deterministic build outputs. */
     private fun serializeTextMapJson(map: Map<String, String>): String {
         val sb = StringBuilder()
         sb.append('{')
@@ -693,6 +741,7 @@ abstract class GenerateThirdPartyLicensesTask : DefaultTask() {
     }
 }
 
+// Register a per-variant license generation task and attach its output directory to generated APK assets.
 androidComponents {
     onVariants { variant ->
         val capName = variant.name.replaceFirstChar { it.uppercase() }

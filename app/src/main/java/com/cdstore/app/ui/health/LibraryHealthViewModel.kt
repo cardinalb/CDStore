@@ -20,11 +20,22 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+/**
+ * ViewModel for [LibraryHealthScreen].
+ *
+ * Streams a reactive [LibraryHealthReport] computed off the main thread by [LibraryHealthEngine],
+ * and exposes cancellable foreground metadata enrichment along with duplicate merge, loan return,
+ * and bulk shelf-assignment actions.
+ */
 class LibraryHealthViewModel(
     private val repository: CdRepository,
     private val appPreferences: AppPreferences
 ) : ViewModel() {
 
+    /**
+     * Live catalog audit report recomputed on [Dispatchers.Default] whenever the collection changes,
+     * keeping duplicate normalization and loan-date parsing off the UI thread.
+     */
     val report: StateFlow<LibraryHealthReport> = repository.observeAllSummaries()
         .map { summaries ->
             LibraryHealthEngine.analyze(
@@ -50,6 +61,10 @@ class LibraryHealthViewModel(
 
     private var enrichJob: Job? = null
 
+    /**
+     * Runs foreground batch lookup for missing covers, genres, and tracklists (without refreshing
+     * market valuations). Each CD is persisted incrementally, so cancellation preserves work done so far.
+     */
     fun autoFillMissingMetadata() {
         if (_isEnriching.value) return
         enrichJob = viewModelScope.launch {
@@ -63,6 +78,7 @@ class LibraryHealthViewModel(
                 )
                 _statusMessage.value = "Updated ${summary.metadataUpdatedCount} CD(s), added ${summary.tracksAddedCount} tracklist(s), cached ${summary.coversCachedCount} cover(s)."
             } catch (_: CancellationException) {
+                // Report graceful cancellation to the user rather than treating it as a network error
                 _statusMessage.value = "Auto-fill cancelled. Already-fetched items were saved."
             } catch (e: Exception) {
                 _statusMessage.value = "Refresh failed: ${e.localizedMessage ?: "network error"}"
@@ -73,11 +89,13 @@ class LibraryHealthViewModel(
         }
     }
 
+    /** Cancels an active foreground [autoFillMissingMetadata] run; already-saved CDs remain intact. */
     fun cancelAutoFill() {
         enrichJob?.cancel()
         enrichJob = null
     }
 
+    /** Consolidates [duplicateIds] into [primaryId], combining play history, tags, notes, and photos. */
     fun mergeDuplicateGroup(primaryId: Long, duplicateIds: List<Long>) {
         viewModelScope.launch {
             try {
@@ -94,6 +112,7 @@ class LibraryHealthViewModel(
         }
     }
 
+    /** Clears borrower metadata on an overdue loaned CD. */
     fun markLoanReturned(cdId: Long) {
         viewModelScope.launch {
             repository.updateLoan(cdId, "", null)
@@ -101,6 +120,7 @@ class LibraryHealthViewModel(
         }
     }
 
+    /** Applies a trimmed shelf/location label to all specified CDs currently missing a location. */
     fun assignShelfToMissing(cdIds: List<Long>, location: String) {
         val clean = location.trim()
         if (cdIds.isEmpty() || clean.isEmpty()) return
@@ -110,10 +130,12 @@ class LibraryHealthViewModel(
         }
     }
 
+    /** Displays a transient status banner message (e.g., after scheduling WorkManager enrichment). */
     fun showStatus(message: String) {
         _statusMessage.value = message
     }
 
+    /** Dismisses the current status banner message. */
     fun clearStatus() {
         _statusMessage.value = null
     }

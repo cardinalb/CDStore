@@ -106,6 +106,15 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+/**
+ * Full-screen detail view for a single CD in the user's collection or wishlist.
+ *
+ * Supports direct inline editing of personal copy fields (star rating, disc & case condition,
+ * digital rip status, price paid, purchase provenance, estimated value, shelf location, tags,
+ * and borrower loan status), play-history logging/deletion, Discogs market-value refresh and
+ * collection push, Cover Art Archive extra-artwork downloads, plain-text / "Now Spinning" PNG
+ * sharing, and pinch-zoomable full-screen artwork inspection.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CdDetailScreen(
@@ -150,6 +159,8 @@ fun CdDetailScreen(
     var showLogPlayNoteDialog by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<Pair<Any, String>?>(null) }
 
+    // --- One-Shot Side Effects ---
+
     LaunchedEffect(statusBanner) {
         val msg = statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
@@ -160,6 +171,7 @@ fun CdDetailScreen(
         if (deleted) onNavigateBack()
     }
 
+    // Consume the one-shot URI before launching the chooser so configuration changes don't re-open it.
     LaunchedEffect(pendingShareCardUri) {
         val uri = pendingShareCardUri ?: return@LaunchedEffect
         viewModel.consumePendingShareCard()
@@ -174,6 +186,8 @@ fun CdDetailScreen(
         } catch (_: ActivityNotFoundException) {
         }
     }
+
+    // --- Top Bar & Empty / Loading State ---
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -226,6 +240,7 @@ fun CdDetailScreen(
                     .padding(innerPadding),
                 contentAlignment = Alignment.Center
             ) {
+                // Distinguish initial Room load from a genuinely missing/deleted record.
                 if (!isLoaded) {
                     CircularProgressIndicator()
                 } else {
@@ -290,6 +305,8 @@ fun CdDetailScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+            // --- Status & Wishlist Banners ---
+
             if (!statusBanner.isNullOrBlank()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -356,12 +373,13 @@ fun CdDetailScreen(
                 }
             }
 
-            // Hero cover + header
+            // --- Hero Cover & Header ---
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.Top
             ) {
+                // Prefer the cropped/local cover file for zoom preview, falling back to a validated HTTPS URL.
                 val coverPreviewModel: Any? = remember(localCover, cd.coverArtUrl) {
                     localCover?.takeIf { it.exists() } ?: UrlSafety.sanitizeHttpsUrl(cd.coverArtUrl)
                 }
@@ -416,7 +434,7 @@ fun CdDetailScreen(
                 }
             }
 
-            // My Copy card (Rating, Condition, Price Paid, Provenance, Value, Play Counter, Loan, Tags, Location, Notes)
+            // --- My Copy Card (Inline Copy, Value, Play History & Loan Editing) ---
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -688,6 +706,7 @@ fun CdDetailScreen(
                             }
                         }
                     }
+                    // Required Discogs API attribution whenever Discogs-linked or market-valued data is shown.
                     if (cd.discogsReleaseId != null || cd.estimatedValue != null) {
                         Text(
                             text = "Data provided by Discogs",
@@ -696,7 +715,7 @@ fun CdDetailScreen(
                         )
                     }
 
-                    // Play Counter + Played Today button
+                    // Play Counter, Share Card, Discogs Push & Recent Play History (owned copies only)
                     if (!cd.isWishlist) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         Row(
@@ -767,6 +786,7 @@ fun CdDetailScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                // Cap inline history to the 5 most recent spins to keep the card compact.
                                 playHistory.take(5).forEach { entry ->
                                     val dateText = dateFormatter.format(Instant.ofEpochMilli(entry.playedAtEpochMs))
                                     Row(
@@ -917,7 +937,7 @@ fun CdDetailScreen(
                 }
             }
 
-            // External Links Card
+            // --- External Links Card ---
             val links = remember(cd.id, cd.title, cd.artist, cd.musicBrainzReleaseId, cd.discogsReleaseId, cd.barcode) {
                 ExternalLinks.buildLinksForCd(cd)
             }
@@ -942,6 +962,7 @@ fun CdDetailScreen(
                         links.forEach { link ->
                             AssistChip(
                                 onClick = {
+                                    // Re-validate HTTPS scheme before handing any URL to an external browser intent.
                                     val safeUrl = UrlSafety.sanitizeHttpsUrl(link.url) ?: return@AssistChip
                                     try {
                                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
@@ -962,7 +983,7 @@ fun CdDetailScreen(
                 }
             }
 
-            // Pressing / Release Details card
+            // --- Pressing Details Card ---
             val detailsRows = buildList {
                 if (cd.barcode.isNotBlank()) add("Barcode" to cd.barcode)
                 if (!cd.label.isNullOrBlank()) add("Label" to cd.label)
@@ -1013,7 +1034,7 @@ fun CdDetailScreen(
                 }
             }
 
-            // Photos & Screenshots Gallery (or Fetch Cover Art Archive Extras)
+            // --- Photos & Artwork Gallery ---
             if (sortedPhotos.isNotEmpty() || !cd.musicBrainzReleaseId.isNullOrBlank()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -1099,7 +1120,7 @@ fun CdDetailScreen(
                 }
             }
 
-            // Tracklist Card
+            // --- Tracklist Card ---
             if (sortedTracks.isNotEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -1180,6 +1201,8 @@ fun CdDetailScreen(
         }
         }
     }
+
+    // --- Inline Editing Dialogs & Full-Screen Artwork Viewer ---
 
     if (showDeleteDialog) {
         DeleteCdDialog(
@@ -1407,6 +1430,12 @@ fun CdDetailScreen(
     }
 }
 
+// --- Share Formatting Helper ---
+
+/**
+ * Formats a human-readable plain-text summary of [item] (artist, title, year, barcode, label,
+ * shelf location, and numbered tracklist) suitable for Android's `ACTION_SEND` share sheet.
+ */
 private fun buildShareText(item: CdWithTracks): String {
     val cd = item.cd
     return buildString {

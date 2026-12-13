@@ -67,6 +67,7 @@ import com.cdstore.app.data.media.CdMediaStore
 import com.cdstore.app.data.media.MediaCategory
 import com.cdstore.app.ui.components.AlbumCoverImage
 
+/** Filter tabs partitioning the findings in [LibraryHealthReport]. */
 private enum class HealthCategory(val label: String) {
     DUPLICATES("Duplicates"),
     MISSING_COVERS("No Cover"),
@@ -77,6 +78,14 @@ private enum class HealthCategory(val label: String) {
     UNRIPPED("Unripped")
 }
 
+/**
+ * Library Health & Catalog Audit screen displaying actionable collection hygiene findings
+ * produced by [LibraryHealthEngine]: duplicate album clusters, missing covers/tracklists/prices/shelves,
+ * overdue loans, and unripped CDs.
+ *
+ * Offers foreground or WorkManager-backed metadata auto-fill, duplicate merging, one-tap
+ * loan returns, and bulk shelf assignment.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun LibraryHealthScreen(
@@ -116,6 +125,7 @@ fun LibraryHealthScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
+            // Cap content width on tablets/foldables so cards stay comfortably readable
             LazyColumn(
                 modifier = Modifier
                     .widthIn(max = 760.dp)
@@ -123,6 +133,7 @@ fun LibraryHealthScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+            // --- Summary & Metadata Enrichment Card ---
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -162,6 +173,7 @@ fun LibraryHealthScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Auto-Fill Now")
                                 }
+                                // WorkManager path continues safely even if the user navigates away or backgrounds the app
                                 OutlinedButton(
                                     onClick = {
                                         BatchEnrichmentWorker.enqueue(
@@ -211,6 +223,7 @@ fun LibraryHealthScreen(
                 }
             }
 
+            // --- Category Filter Strip ---
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(HealthCategory.entries) { cat ->
@@ -232,6 +245,7 @@ fun LibraryHealthScreen(
                 }
             }
 
+            // --- Duplicate Groups & Issue Lists ---
             if (selectedCategory == HealthCategory.DUPLICATES) {
                 if (report.duplicateGroups.isEmpty()) {
                     item { HealthyEmptyMessage("No duplicate albums detected across your collection.") }
@@ -354,6 +368,8 @@ fun LibraryHealthScreen(
         }
     }
 
+    // --- Merge & Bulk Shelf Dialogs ---
+
     mergingGroup?.let { group ->
         MergeDuplicatesDialog(
             group = group,
@@ -415,13 +431,19 @@ fun LibraryHealthScreen(
     }
 }
 
+/**
+ * Confirmation dialog for consolidating a [DuplicateAlbumGroup] into a single primary CD.
+ *
+ * Pre-selects the richest copy by weighting track count, cached local cover, purchase price,
+ * shelf location, rating, and play count so users rarely need to hunt for the best target.
+ */
 @Composable
 private fun MergeDuplicatesDialog(
     group: DuplicateAlbumGroup,
     onDismiss: () -> Unit,
     onConfirmMerge: (Long) -> Unit
 ) {
-    // Default to copy with the most metadata/tracks
+    // Default to the copy with the richest metadata, local cover art, and play history
     val defaultPrimary = remember(group) {
         group.copies.maxByOrNull { summary ->
             var score = summary.trackCount * 2
@@ -494,6 +516,9 @@ private fun MergeDuplicatesDialog(
     )
 }
 
+// --- Reusable Row & Empty-State Components ---
+
+/** Compact clickable CD row used across duplicate groups and single-issue audit lists. */
 @Composable
 private fun HealthCdRow(
     summary: CdSummary,
@@ -539,6 +564,7 @@ private fun HealthCdRow(
     }
 }
 
+/** Positive empty-state banner shown when a health category has zero findings. */
 @Composable
 private fun HealthyEmptyMessage(text: String) {
     Card(

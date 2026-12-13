@@ -3,13 +3,18 @@
 
 package com.cdstore.app.data.remote
 
+/**
+ * Utilities for normalizing retail music barcodes (UPC-A / EAN-13), formatting
+ * and parsing track durations, and extracting release years from partial dates.
+ */
 object BarcodeUtils {
 
     private val WHITESPACE_AND_DASHES_REGEX = Regex("[\\s-]+")
     private val LEADING_YEAR_REGEX = Regex("^(\\d{4})")
 
     /**
-     * Strips whitespace and common formatting dashes from a raw barcode string.
+     * Strips leading/trailing whitespace and common formatting spaces or dashes
+     * from a raw barcode string without altering its characters or check digit.
      */
     fun sanitize(raw: String): String {
         return raw.trim().replace(WHITESPACE_AND_DASHES_REGEX, "")
@@ -18,6 +23,10 @@ object BarcodeUtils {
     /**
      * Produces a canonical string for duplicate comparison so equivalent
      * UPC-A (12 digits) and EAN-13 (leading-zero 13 digits) match reliably.
+     *
+     * Purely numeric barcodes have leading zeros stripped (keeping the trailing
+     * check digit intact, and returning `"0"` if all digits are zero); alphanumeric
+     * codes are lowercased for case-insensitive matching.
      */
     fun normalizeForComparison(raw: String): String {
         val cleaned = sanitize(raw)
@@ -31,8 +40,13 @@ object BarcodeUtils {
     }
 
     /**
-     * Builds ordered barcode variants to query against MusicBrainz, handling
-     * common UPC-A <-> EAN-13 leading-zero differences.
+     * Builds an ordered, deduplicated list of barcode variants to query against
+     * MusicBrainz, handling common UPC-A <-> EAN-13 leading-zero differences
+     * while keeping the original check digit untouched.
+     *
+     * MusicBrainz stores barcodes exactly as printed on a sleeve, so a North American
+     * 12-digit UPC-A and a 13-digit zero-padded EAN-13 may be indexed under different
+     * lengths. The sanitized input is always placed first.
      */
     fun buildMusicBrainzCandidates(raw: String): List<String> {
         val cleaned = sanitize(raw)
@@ -60,6 +74,7 @@ object BarcodeUtils {
                     candidates.add("00$digitsOnly")
                 }
             }
+            // Also try stripping multiple leading zeros when the remaining core is still a plausible UPC/EAN length
             val stripped = digitsOnly.trimStart('0')
             if (stripped.length in 10..12 && stripped != digitsOnly) {
                 candidates.add(stripped)
@@ -69,10 +84,13 @@ object BarcodeUtils {
     }
 
     /**
-     * Formats milliseconds as M:SS or H:MM:SS.
+     * Formats milliseconds as `M:SS` or `H:MM:SS`, rounding to the nearest second.
+     *
+     * @return `"—"` when [durationMs] is `null` or non-positive.
      */
     fun formatDuration(durationMs: Long?): String {
         if (durationMs == null || durationMs <= 0L) return "—"
+        // Round half-up to the nearest second instead of truncating fractional seconds
         val totalSeconds = (durationMs + 500L) / 1000L
         val hours = totalSeconds / 3600L
         val minutes = (totalSeconds % 3600L) / 60L
@@ -85,7 +103,11 @@ object BarcodeUtils {
     }
 
     /**
-     * Parses a duration like "3:45" or "1:02:05" into milliseconds.
+     * Parses a duration string such as `"3:45"` (`M:SS`) or `"1:02:05"` (`H:MM:SS`)
+     * into milliseconds.
+     *
+     * @return Duration in milliseconds, or `null` for blank strings, `"—"`,
+     *         malformed values, or out-of-range minutes/seconds.
      */
     fun parseDurationMs(input: String?): Long? {
         val trimmed = input?.trim().orEmpty()
@@ -113,6 +135,12 @@ object BarcodeUtils {
         }
     }
 
+    /**
+     * Extracts a leading 4-digit release year from full or partial date strings
+     * (e.g. `"1997-06-16"`, `"1997-06"`, or `"1997"`).
+     *
+     * @return Year within `1900..2100`, or `null` if missing or outside the plausible range.
+     */
     fun extractYear(dateString: String?): Int? {
         if (dateString.isNullOrBlank()) return null
         val match = LEADING_YEAR_REGEX.find(dateString.trim()) ?: return null
