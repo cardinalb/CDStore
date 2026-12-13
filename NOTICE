@@ -28,8 +28,9 @@ While CDStore's own source code is licensed under the Apache License 2.0,
 compiled APKs also link against and bundle proprietary Google libraries that
 remain subject to Google's respective terms and are NOT licensed under Apache 2.0:
 
-- Google ML Kit (`com.google.mlkit:barcode-scanning`,
-  `com.google.mlkit:text-recognition` and their bundled native libraries):
+- Google ML Kit (`com.google.android.gms:play-services-mlkit-barcode-scanning`,
+  `com.google.android.gms:play-services-mlkit-text-recognition`, delivered dynamically via
+  Google Play Services):
   ML Kit Terms of Service (https://developers.google.com/ml-kit/terms)
 - Google Play Services Auth (`com.google.android.gms:play-services-auth`):
   Android Software Development Kit License

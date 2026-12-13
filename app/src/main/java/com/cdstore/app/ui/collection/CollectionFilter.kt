@@ -109,45 +109,66 @@ data class CollectionFilterState(
  */
 object CollectionFilterEngine {
 
-    private val LEADING_ARTICLE_REGEX = Regex("^(?:the|a|an)\\s+", RegexOption.IGNORE_CASE)
-
     /**
-     * Strips leading English articles ("The ", "A ", "An ") when followed by non-blank text
-     * so "The Beatles" sorts and indexes under B rather than piling under T.
+     * Strips leading English articles ("The ", "A ", "An ") when followed by whitespace and non-blank
+     * text so "The Beatles" sorts and indexes under B rather than piling under T.
      * Falls back to the trimmed original if the entire value is just an article (e.g. band name "The").
+     *
+     * Implemented with direct `regionMatches` prefix checks instead of Regex to stay allocation-light
+     * on hot sorting and fast-scroller paths.
      */
     fun sortKeyIgnoringArticles(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        val stripped = LEADING_ARTICLE_REGEX.replaceFirst(trimmed, "").trim()
-        return stripped.ifEmpty { trimmed }
+        val articleLen = when {
+            trimmed.length > 3 &&
+                trimmed.regionMatches(0, "the", 0, 3, ignoreCase = true) &&
+                trimmed[3].isWhitespace() -> 3
+            trimmed.length > 2 &&
+                trimmed.regionMatches(0, "an", 0, 2, ignoreCase = true) &&
+                trimmed[2].isWhitespace() -> 2
+            trimmed.length > 1 &&
+                trimmed.regionMatches(0, "a", 0, 1, ignoreCase = true) &&
+                trimmed[1].isWhitespace() -> 1
+            else -> 0
+        }
+        if (articleLen == 0) return trimmed
+        var idx = articleLen
+        while (idx < trimmed.length && trimmed[idx].isWhitespace()) idx++
+        return if (idx < trimmed.length) trimmed.substring(idx) else trimmed
     }
 
-    // Reusable entity comparators. Nullable numeric fields (releaseYear, purchasePrice) use
-    // opposite-extreme sentinels so missing values always sink to the bottom in both asc and desc sorts.
+    /** Precomputed sort-key wrapper used by Schwartzian transform sorts to avoid O(N log N) key work. */
+    private class SortKeyEntry<T>(
+        val item: T,
+        val cd: CdEntity,
+        val artistKey: String,
+        val titleKey: String
+    )
+
+    // Reusable entity comparators for sorts that do not require article-stripped string keys.
     private val CD_DATE_ADDED_DESC = compareByDescending<CdEntity> { it.addedAtEpochMs }
     private val CD_DATE_ADDED_ASC = compareBy<CdEntity> { it.addedAtEpochMs }
-    private val CD_ARTIST_ASC = compareBy<CdEntity, String>(String.CASE_INSENSITIVE_ORDER) {
-        sortKeyIgnoringArticles(it.artist)
-    }
-        .thenBy { it.releaseYear ?: Int.MAX_VALUE }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.title) }
-    private val CD_TITLE_ASC = compareBy<CdEntity, String>(String.CASE_INSENSITIVE_ORDER) {
-        sortKeyIgnoringArticles(it.title)
-    }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.artist) }
-    private val CD_YEAR_DESC = compareByDescending<CdEntity> { it.releaseYear ?: Int.MIN_VALUE }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.artist) }
-    private val CD_YEAR_ASC = compareBy<CdEntity> { it.releaseYear ?: Int.MAX_VALUE }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.artist) }
     private val CD_RATING_DESC = compareByDescending<CdEntity> { it.rating }
         .thenByDescending { it.addedAtEpochMs }
-    private val CD_PRICE_DESC = compareByDescending<CdEntity> { it.purchasePrice ?: Double.NEGATIVE_INFINITY }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.artist) }
-    private val CD_PRICE_ASC = compareBy<CdEntity> { it.purchasePrice ?: Double.POSITIVE_INFINITY }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.artist) }
     private val CD_PLAYS_DESC = compareByDescending<CdEntity> { it.playCount }
         .thenByDescending { it.lastPlayedEpochMs ?: 0L }
+
+    // Precomputed-key comparators. Nullable numeric fields (releaseYear, purchasePrice) use
+    // opposite-extreme sentinels so missing values always sink to the bottom in both asc and desc sorts.
+    private val KEY_ARTIST_ASC = compareBy<SortKeyEntry<*>, String>(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
+        .thenBy { it.cd.releaseYear ?: Int.MAX_VALUE }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.titleKey }
+    private val KEY_TITLE_ASC = compareBy<SortKeyEntry<*>, String>(String.CASE_INSENSITIVE_ORDER) { it.titleKey }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
+    private val KEY_YEAR_DESC = compareByDescending<SortKeyEntry<*>> { it.cd.releaseYear ?: Int.MIN_VALUE }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
+    private val KEY_YEAR_ASC = compareBy<SortKeyEntry<*>> { it.cd.releaseYear ?: Int.MAX_VALUE }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
+    private val KEY_PRICE_DESC = compareByDescending<SortKeyEntry<*>> { it.cd.purchasePrice ?: Double.NEGATIVE_INFINITY }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
+    private val KEY_PRICE_ASC = compareBy<SortKeyEntry<*>> { it.cd.purchasePrice ?: Double.POSITIVE_INFINITY }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artistKey }
 
     /**
      * Filters and sorts full [CdWithTracks] items completely in memory, scanning embedded track titles
@@ -161,8 +182,7 @@ object CollectionFilterEngine {
                     matchesCdText(item.cd, needle) ||
                     item.tracks.any { it.title.contains(needle, ignoreCase = true) })
         }
-        val cdComparator = comparatorFor(filter.sortOption)
-        return filtered.sortedWith { a, b -> cdComparator.compare(a.cd, b.cd) }
+        return sortWithPrecomputedKeys(filtered, filter.sortOption) { it.cd }
     }
 
     /**
@@ -183,8 +203,57 @@ object CollectionFilterEngine {
                     item.cd.id in matchingTrackCdIds ||
                     matchesCdText(item.cd, needle))
         }
-        val cdComparator = comparatorFor(filter.sortOption)
-        return filtered.sortedWith { a, b -> cdComparator.compare(a.cd, b.cd) }
+        return sortWithPrecomputedKeys(filtered, filter.sortOption) { it.cd }
+    }
+
+    /**
+     * Sorts [items] by [sortOption], precomputing article-stripped sort keys once per item in O(N)
+     * (Schwartzian transform) for string-keyed sorts to avoid repeated allocations inside comparators.
+     */
+    private inline fun <T> sortWithPrecomputedKeys(
+        items: List<T>,
+        sortOption: SortOption,
+        crossinline cdOf: (T) -> CdEntity
+    ): List<T> {
+        if (items.size <= 1) return items
+        val directComparator: Comparator<CdEntity>? = when (sortOption) {
+            SortOption.DATE_ADDED_DESC -> CD_DATE_ADDED_DESC
+            SortOption.DATE_ADDED_ASC -> CD_DATE_ADDED_ASC
+            SortOption.RATING_DESC -> CD_RATING_DESC
+            SortOption.PLAYS_DESC -> CD_PLAYS_DESC
+            else -> null
+        }
+        if (directComparator != null) {
+            return items.sortedWith { a, b -> directComparator.compare(cdOf(a), cdOf(b)) }
+        }
+        val needsTitleKey = sortOption == SortOption.ARTIST_ASC || sortOption == SortOption.TITLE_ASC
+        val keyed = ArrayList<SortKeyEntry<T>>(items.size)
+        for (item in items) {
+            val cd = cdOf(item)
+            keyed.add(
+                SortKeyEntry(
+                    item = item,
+                    cd = cd,
+                    artistKey = sortKeyIgnoringArticles(cd.artist),
+                    titleKey = if (needsTitleKey) sortKeyIgnoringArticles(cd.title) else ""
+                )
+            )
+        }
+        val keyComparator = when (sortOption) {
+            SortOption.ARTIST_ASC -> KEY_ARTIST_ASC
+            SortOption.TITLE_ASC -> KEY_TITLE_ASC
+            SortOption.YEAR_DESC -> KEY_YEAR_DESC
+            SortOption.YEAR_ASC -> KEY_YEAR_ASC
+            SortOption.PRICE_DESC -> KEY_PRICE_DESC
+            SortOption.PRICE_ASC -> KEY_PRICE_ASC
+            else -> KEY_ARTIST_ASC
+        }
+        keyed.sortWith(keyComparator)
+        val result = ArrayList<T>(keyed.size)
+        for (entry in keyed) {
+            result.add(entry.item)
+        }
+        return result
     }
 
     /** Evaluates all non-query structured facets (tab, status flags, drill-downs, condition, rating). */
@@ -283,9 +352,11 @@ object CollectionFilterEngine {
                 .values
                 .map { group ->
                     val label = group.first().cd.artist.trim().ifBlank { "Unknown Artist" }
-                    CdGroupSection(key = "artist:${label.lowercase()}", title = label, items = group)
+                    val section = CdGroupSection(key = "artist:${label.lowercase()}", title = label, items = group)
+                    section to sortKeyIgnoringArticles(label)
                 }
-                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { sortKeyIgnoringArticles(it.title) })
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.second })
+                .map { it.first }
             GroupMode.LOCATION -> items
                 .groupBy { it.cd.location.trim().ifBlank { "No Shelf Assigned" }.lowercase() }
                 .values
@@ -310,18 +381,5 @@ object CollectionFilterEngine {
                     CdGroupSection(key = "decade:$decade", title = label, items = group)
                 }
         }
-    }
-
-    private fun comparatorFor(sortOption: SortOption): Comparator<CdEntity> = when (sortOption) {
-        SortOption.DATE_ADDED_DESC -> CD_DATE_ADDED_DESC
-        SortOption.DATE_ADDED_ASC -> CD_DATE_ADDED_ASC
-        SortOption.ARTIST_ASC -> CD_ARTIST_ASC
-        SortOption.TITLE_ASC -> CD_TITLE_ASC
-        SortOption.YEAR_DESC -> CD_YEAR_DESC
-        SortOption.YEAR_ASC -> CD_YEAR_ASC
-        SortOption.RATING_DESC -> CD_RATING_DESC
-        SortOption.PRICE_DESC -> CD_PRICE_DESC
-        SortOption.PRICE_ASC -> CD_PRICE_ASC
-        SortOption.PLAYS_DESC -> CD_PLAYS_DESC
     }
 }

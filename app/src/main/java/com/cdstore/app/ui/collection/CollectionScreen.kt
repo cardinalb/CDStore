@@ -95,6 +95,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -178,6 +179,23 @@ fun CollectionScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val undoLabel = stringResource(R.string.action_undo)
+
+    // Stable item callbacks prevent all visible rows/tiles from recomposing when entering or
+    // exiting multi-select mode, reading the latest selection flag on click instead of capturing it.
+    val currentSelectionMode by rememberUpdatedState(isSelectionMode)
+    val currentOnOpenCdDetail by rememberUpdatedState(onOpenCdDetail)
+    val onCdItemClick: (Long) -> Unit = remember(viewModel) {
+        { cdId ->
+            if (currentSelectionMode) {
+                viewModel.toggleSelection(cdId)
+            } else {
+                currentOnOpenCdDetail(cdId)
+            }
+        }
+    }
+    val onCdItemLongClick: (Long) -> Unit = remember(viewModel) {
+        { cdId -> viewModel.toggleSelection(cdId) }
+    }
 
     // --- Screen Effects & Back Handling ---
 
@@ -618,6 +636,7 @@ fun CollectionScreen(
                                 val isCollapsed = section.key in collapsedGroupKeys
                                 item(
                                     key = "ghdr_${section.key}",
+                                    contentType = "group_header",
                                     span = { GridItemSpan(maxLineSpan) }
                                 ) {
                                     GroupSectionHeader(
@@ -634,39 +653,35 @@ fun CollectionScreen(
                                     )
                                 }
                                 if (!isCollapsed) {
-                                    items(section.items, key = { it.cd.id }) { item ->
+                                    items(
+                                        items = section.items,
+                                        key = { it.cd.id },
+                                        contentType = { "cd_grid" }
+                                    ) { item ->
                                         val selected = item.cd.id in selectedIds
                                         CdGridCard(
                                             item = item,
                                             mediaStore = mediaStore,
                                             isSelected = selected,
-                                            onClick = {
-                                                if (isSelectionMode) {
-                                                    viewModel.toggleSelection(item.cd.id)
-                                                } else {
-                                                    onOpenCdDetail(item.cd.id)
-                                                }
-                                            },
-                                            onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                            onClick = onCdItemClick,
+                                            onLongClick = onCdItemLongClick
                                         )
                                     }
                                 }
                             }
                         } else {
-                            items(uiState.items, key = { it.cd.id }) { item ->
+                            items(
+                                items = uiState.items,
+                                key = { it.cd.id },
+                                contentType = { "cd_grid" }
+                            ) { item ->
                                 val selected = item.cd.id in selectedIds
                                 CdGridCard(
                                     item = item,
                                     mediaStore = mediaStore,
                                     isSelected = selected,
-                                    onClick = {
-                                        if (isSelectionMode) {
-                                            viewModel.toggleSelection(item.cd.id)
-                                        } else {
-                                            onOpenCdDetail(item.cd.id)
-                                        }
-                                    },
-                                    onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                    onClick = onCdItemClick,
+                                    onLongClick = onCdItemLongClick
                                 )
                             }
                         }
@@ -732,10 +747,14 @@ fun CollectionScreen(
                             verticalArrangement = Arrangement.spacedBy(if (compactList) 6.dp else 10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
+                            val rowContentType = if (compactList) "cd_compact" else "cd_card"
                             if (isGrouped) {
                                 uiState.groupedSections.forEach { section ->
                                     val isCollapsed = section.key in collapsedGroupKeys
-                                    item(key = "hdr_${section.key}") {
+                                    item(
+                                        key = "hdr_${section.key}",
+                                        contentType = "group_header"
+                                    ) {
                                         GroupSectionHeader(
                                             title = section.title,
                                             count = section.items.size,
@@ -750,60 +769,54 @@ fun CollectionScreen(
                                         )
                                     }
                                     if (!isCollapsed) {
-                                        items(section.items, key = { it.cd.id }) { item ->
+                                        items(
+                                            items = section.items,
+                                            key = { it.cd.id },
+                                            contentType = { rowContentType }
+                                        ) { item ->
                                             val selected = item.cd.id in selectedIds
-                                            val clickHandler = {
-                                                if (isSelectionMode) {
-                                                    viewModel.toggleSelection(item.cd.id)
-                                                } else {
-                                                    onOpenCdDetail(item.cd.id)
-                                                }
-                                            }
                                             if (compactList) {
                                                 CdCompactListCard(
                                                     item = item,
                                                     mediaStore = mediaStore,
                                                     isSelected = selected,
-                                                    onClick = clickHandler,
-                                                    onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                                    onClick = onCdItemClick,
+                                                    onLongClick = onCdItemLongClick
                                                 )
                                             } else {
                                                 CdListCard(
                                                     item = item,
                                                     mediaStore = mediaStore,
                                                     isSelected = selected,
-                                                    onClick = clickHandler,
-                                                    onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                                    onClick = onCdItemClick,
+                                                    onLongClick = onCdItemLongClick
                                                 )
                                             }
                                         }
                                     }
                                 }
                             } else {
-                                items(uiState.items, key = { it.cd.id }) { item ->
+                                items(
+                                    items = uiState.items,
+                                    key = { it.cd.id },
+                                    contentType = { rowContentType }
+                                ) { item ->
                                     val selected = item.cd.id in selectedIds
-                                    val clickHandler = {
-                                        if (isSelectionMode) {
-                                            viewModel.toggleSelection(item.cd.id)
-                                        } else {
-                                            onOpenCdDetail(item.cd.id)
-                                        }
-                                    }
                                     if (compactList) {
                                         CdCompactListCard(
                                             item = item,
                                             mediaStore = mediaStore,
                                             isSelected = selected,
-                                            onClick = clickHandler,
-                                            onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                            onClick = onCdItemClick,
+                                            onLongClick = onCdItemLongClick
                                         )
                                     } else {
                                         CdListCard(
                                             item = item,
                                             mediaStore = mediaStore,
                                             isSelected = selected,
-                                            onClick = clickHandler,
-                                            onLongClick = { viewModel.toggleSelection(item.cd.id) }
+                                            onClick = onCdItemClick,
+                                            onLongClick = onCdItemLongClick
                                         )
                                     }
                                 }
@@ -1009,13 +1022,13 @@ private fun CdCompactListCard(
     item: CdSummary,
     mediaStore: CdMediaStore,
     isSelected: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {}
+    onClick: (Long) -> Unit,
+    onLongClick: (Long) -> Unit = {}
 ) {
     val cd = item.cd
     val currency = LocalAppCurrency.current
     val localCover = remember(cd.localCoverFileName) {
-        cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+        cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
     }
     val sub = remember(cd.artist, cd.releaseYear, cd.loanedTo, cd.location) {
         buildList {
@@ -1028,7 +1041,10 @@ private fun CdCompactListCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .combinedClickable(
+                onClick = { onClick(cd.id) },
+                onLongClick = { onLongClick(cd.id) }
+            ),
         shape = RoundedCornerShape(10.dp),
         border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(
@@ -1098,13 +1114,13 @@ private fun CdListCard(
     item: CdSummary,
     mediaStore: CdMediaStore,
     isSelected: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {}
+    onClick: (Long) -> Unit,
+    onLongClick: (Long) -> Unit = {}
 ) {
     val cd = item.cd
     val currency = LocalAppCurrency.current
     val localCover = remember(cd.localCoverFileName) {
-        cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+        cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
     }
     val subtitle = remember(cd.releaseYear, cd.format, item.trackCount) {
         buildList {
@@ -1120,7 +1136,10 @@ private fun CdListCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .combinedClickable(
+                onClick = { onClick(cd.id) },
+                onLongClick = { onLongClick(cd.id) }
+            ),
         shape = RoundedCornerShape(14.dp),
         border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(
@@ -1278,17 +1297,20 @@ private fun CdGridCard(
     item: CdSummary,
     mediaStore: CdMediaStore,
     isSelected: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {}
+    onClick: (Long) -> Unit,
+    onLongClick: (Long) -> Unit = {}
 ) {
     val cd = item.cd
     val localCover = remember(cd.localCoverFileName) {
-        cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+        cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
     }
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .combinedClickable(
+                onClick = { onClick(cd.id) },
+                onLongClick = { onLongClick(cd.id) }
+            ),
         shape = RoundedCornerShape(14.dp),
         border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(

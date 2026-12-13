@@ -81,45 +81,46 @@ object ZipBackupManager {
         playHistoryByCdId: Map<Long, List<PlayHistoryEntity>> = emptyMap(),
         portfolioSnapshots: List<PortfolioSnapshotEntity> = emptyList()
     ): ZipExportSummary {
-        val jsonContent = CollectionBackupManager.exportToJson(
-            items = items,
-            playHistoryByCdId = playHistoryByCdId,
-            portfolioSnapshots = portfolioSnapshots
-        )
-        val csvContent = CollectionBackupManager.exportToCsv(items)
-
         var coversBundled = 0
         var photosBundled = 0
         val writtenEntries = HashSet<String>()
         val crc = CRC32()
+        val copyBuffer = ByteArray(STREAM_BUFFER_SIZE)
 
         ZipOutputStream(outputStream.buffered()).use { zip ->
-            writeDeflatedBytesEntry(zip, BACKUP_JSON_ENTRY, jsonContent.toByteArray(Charsets.UTF_8), writtenEntries)
-            writeDeflatedBytesEntry(zip, BACKUP_CSV_ENTRY, csvContent.toByteArray(Charsets.UTF_8), writtenEntries)
+            // Write JSON first, then generate CSV so both full serialized strings are not held in RAM at once.
+            run {
+                val jsonBytes = CollectionBackupManager.exportToJson(
+                    items = items,
+                    playHistoryByCdId = playHistoryByCdId,
+                    portfolioSnapshots = portfolioSnapshots
+                ).toByteArray(Charsets.UTF_8)
+                writeDeflatedBytesEntry(zip, BACKUP_JSON_ENTRY, jsonBytes, writtenEntries)
+            }
+            run {
+                val csvBytes = CollectionBackupManager.exportToCsv(items).toByteArray(Charsets.UTF_8)
+                writeDeflatedBytesEntry(zip, BACKUP_CSV_ENTRY, csvBytes, writtenEntries)
+            }
 
             for (item in items) {
                 val coverFile = item.cd.localCoverFileName
                 if (!coverFile.isNullOrBlank()) {
                     val safeName = FileMediaStorage.sanitizeFileName(coverFile)
                     val entryPath = "$COVERS_PREFIX$safeName"
-                    if (entryPath !in writtenEntries) {
-                        val bytes = mediaStorage.readBytes(MediaCategory.COVER, safeName)
-                        if (bytes != null) {
-                            writeStoredBytesEntry(zip, entryPath, bytes, writtenEntries, crc)
-                            coversBundled++
-                        }
+                    if (entryPath !in writtenEntries &&
+                        writeStoredMediaEntry(zip, entryPath, mediaStorage, MediaCategory.COVER, safeName, writtenEntries, crc, copyBuffer)
+                    ) {
+                        coversBundled++
                     }
                 }
 
                 for (photo in item.photos) {
                     val safeName = FileMediaStorage.sanitizeFileName(photo.fileName)
                     val entryPath = "$PHOTOS_PREFIX$safeName"
-                    if (entryPath !in writtenEntries) {
-                        val bytes = mediaStorage.readBytes(MediaCategory.PHOTO, safeName)
-                        if (bytes != null) {
-                            writeStoredBytesEntry(zip, entryPath, bytes, writtenEntries, crc)
-                            photosBundled++
-                        }
+                    if (entryPath !in writtenEntries &&
+                        writeStoredMediaEntry(zip, entryPath, mediaStorage, MediaCategory.PHOTO, safeName, writtenEntries, crc, copyBuffer)
+                    ) {
+                        photosBundled++
                     }
                 }
             }
@@ -167,9 +168,14 @@ object ZipBackupManager {
         var entryCount = 0
         var totalBytesExtracted = 0L
 
-        // Stage extracted images in an isolated temp directory first so corrupt/invalid ZIPs
-        // or unreferenced media never clobber or pollute live app storage.
-        val stagingRoot: File = Files.createTempDirectory("cdstore_zip_stage_").toFile()
+        // Stage extracted images in an isolated temp directory (preferring the same filesystem as
+        // mediaStorage so committing files can use an O(1) atomic rename instead of copying twice).
+        val stagingBase = mediaStorage.stagingBaseDir()
+        val stagingRoot: File = if (stagingBase != null && stagingBase.isDirectory) {
+            Files.createTempDirectory(stagingBase.toPath(), ".cdstore_zip_stage_").toFile()
+        } else {
+            Files.createTempDirectory("cdstore_zip_stage_").toFile()
+        }
         val stagedCovers = LinkedHashMap<String, File>()
         val stagedPhotos = LinkedHashMap<String, File>()
 
@@ -270,9 +276,7 @@ object ZipBackupManager {
             for ((safeName, stagedFile) in stagedCovers) {
                 if (referencedCovers.isEmpty() || safeName in referencedCovers) {
                     if (!mediaStorage.exists(MediaCategory.COVER, safeName)) {
-                        stagedFile.inputStream().buffered().use { input ->
-                            mediaStorage.writeStream(MediaCategory.COVER, safeName, input)
-                        }
+                        mediaStorage.moveFileInto(MediaCategory.COVER, safeName, stagedFile)
                         restoredImages++
                     }
                 }
@@ -280,9 +284,7 @@ object ZipBackupManager {
             for ((safeName, stagedFile) in stagedPhotos) {
                 if (referencedPhotos.isEmpty() || safeName in referencedPhotos) {
                     if (!mediaStorage.exists(MediaCategory.PHOTO, safeName)) {
-                        stagedFile.inputStream().buffered().use { input ->
-                            mediaStorage.writeStream(MediaCategory.PHOTO, safeName, input)
-                        }
+                        mediaStorage.moveFileInto(MediaCategory.PHOTO, safeName, stagedFile)
                         restoredImages++
                     }
                 }
@@ -405,6 +407,66 @@ object ZipBackupManager {
         zip.putNextEntry(ZipEntry(entryName))
         zip.write(bytes)
         zip.closeEntry()
+    }
+
+    private const val STREAM_BUFFER_SIZE = 16 * 1024
+
+    /**
+     * Streams a media image directly from disk into a `STORED` ZIP entry using a reusable buffer
+     * (pass 1 computes CRC32 and exact length; pass 2 streams bytes to [zip]) so large photos never
+     * allocate full-file byte arrays on the heap. Falls back to [MediaStorage.readBytes] for
+     * non-file-backed test implementations.
+     */
+    private fun writeStoredMediaEntry(
+        zip: ZipOutputStream,
+        entryName: String,
+        mediaStorage: MediaStorage,
+        category: MediaCategory,
+        safeName: String,
+        written: MutableSet<String>,
+        crc: CRC32,
+        buffer: ByteArray
+    ): Boolean {
+        val file = try {
+            mediaStorage.resolveFile(category, safeName)
+        } catch (_: Exception) {
+            null
+        }
+        if (file != null && file.exists() && file.isFile) {
+            if (!written.add(entryName)) return false
+            crc.reset()
+            var totalSize = 0L
+            file.inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    crc.update(buffer, 0, n)
+                    totalSize += n
+                }
+            }
+            val entry = ZipEntry(entryName).apply {
+                method = ZipEntry.STORED
+                size = totalSize
+                compressedSize = totalSize
+                this.crc = crc.value
+            }
+            zip.putNextEntry(entry)
+            file.inputStream().use { input ->
+                var remaining = totalSize
+                while (remaining > 0L) {
+                    val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                    val n = input.read(buffer, 0, toRead)
+                    if (n <= 0) break
+                    zip.write(buffer, 0, n)
+                    remaining -= n
+                }
+            }
+            zip.closeEntry()
+            return true
+        }
+        val bytes = mediaStorage.readBytes(category, safeName) ?: return false
+        writeStoredBytesEntry(zip, entryName, bytes, written, crc)
+        return true
     }
 
     /**

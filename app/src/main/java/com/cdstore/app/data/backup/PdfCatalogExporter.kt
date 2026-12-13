@@ -345,7 +345,11 @@ object PdfCatalogExporter {
                 }
                 BitmapFactory.decodeFile(
                     file.absolutePath,
-                    BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        // Opaque JPEG covers have no alpha channel; RGB_565 halves per-thumbnail RAM.
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
                 )
             } else {
                 val bytes = mediaStorage.readBytes(MediaCategory.COVER, localCoverFileName) ?: return null
@@ -360,7 +364,10 @@ object PdfCatalogExporter {
                     bytes,
                     0,
                     bytes.size,
-                    BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
                 )
             }
         } catch (_: Exception) {

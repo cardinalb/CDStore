@@ -4,6 +4,9 @@
 package com.cdstore.app.ui.scanner
 
 import android.annotation.SuppressLint
+import android.graphics.ImageFormat
+import android.media.Image
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.MotionEvent
@@ -117,6 +120,9 @@ fun CameraBarcodeScanner(
             .build()
         BarcodeScanning.getClient(options)
     }
+    // Reusable NV21 crop buffer accessed exclusively on cameraExecutor to avoid per-frame OCR allocations.
+    val ocrCropBufferRef = remember { AtomicReference<ByteArray?>(null) }
+
     // Lazily initialize ML Kit Latin OCR only when the user actually enters Spine OCR mode
     val textRecognizerRef = remember { AtomicReference<TextRecognizer?>(null) }
 
@@ -249,7 +255,8 @@ fun CameraBarcodeScanner(
                                 return@setAnalyzer
                             }
 
-                            val now = System.currentTimeMillis()
+                            // Use monotonic elapsedRealtime so clock adjustments cannot stall throttling.
+                            val now = SystemClock.elapsedRealtime()
                             if (currentMode == ScannerInputMode.BARCODE) {
                                 // Throttle barcode inference to ~8 fps (120 ms) to keep battery/CPU usage modest
                                 val prev = lastBarcodeTimestampMs.get()
@@ -286,32 +293,39 @@ fun CameraBarcodeScanner(
                                     return@setAnalyzer
                                 }
                                 lastOcrTimestampMs.set(now)
-                                // ML Kit returns line bounding boxes in upright (post-rotation) coordinates
                                 val rotation = imageProxy.imageInfo.rotationDegrees
+                                // Crop YUV_420_888 directly to the spine viewfinder band (~36% of pixels)
+                                // so ML Kit skips detecting/recognizing background text outside the viewfinder.
+                                val croppedOcrImage = buildCroppedSpineOcrInputImage(
+                                    mediaImage = mediaImage,
+                                    rotationDegrees = rotation,
+                                    reusableBuffer = ocrCropBufferRef
+                                )
+                                val inputImage = croppedOcrImage ?: InputImage.fromMediaImage(mediaImage, rotation)
+                                val applyPostCropFilter = croppedOcrImage == null
                                 val uprightWidth = if (rotation == 90 || rotation == 270) imageProxy.height else imageProxy.width
                                 val uprightHeight = if (rotation == 90 || rotation == 270) imageProxy.width else imageProxy.height
-                                // Restrict OCR matches to the central horizontal band matching the spine viewfinder
-                                val roiLeft = (uprightWidth * 0.05f).toInt()
-                                val roiRight = (uprightWidth * 0.95f).toInt()
-                                val roiTop = (uprightHeight * 0.24f).toInt()
-                                val roiBottom = (uprightHeight * 0.64f).toInt()
+                                val roiLeft = (uprightWidth * SPINE_ROI_LEFT).toInt()
+                                val roiRight = (uprightWidth * SPINE_ROI_RIGHT).toInt()
+                                val roiTop = (uprightHeight * SPINE_ROI_TOP).toInt()
+                                val roiBottom = (uprightHeight * SPINE_ROI_BOTTOM).toInt()
 
-                                val inputImage = InputImage.fromMediaImage(
-                                    mediaImage,
-                                    rotation
-                                )
                                 try {
                                     getOrCreateTextRecognizer().process(inputImage)
                                         .addOnSuccessListener { visionText ->
                                             val lines = visionText.textBlocks.flatMap { block ->
                                                 block.lines.filter { line ->
-                                                    val box = line.boundingBox
-                                                    if (box == null || uprightWidth <= 0 || uprightHeight <= 0) {
+                                                    if (!applyPostCropFilter) {
                                                         true
                                                     } else {
-                                                        val cx = box.centerX()
-                                                        val cy = box.centerY()
-                                                        cx in roiLeft..roiRight && cy in roiTop..roiBottom
+                                                        val box = line.boundingBox
+                                                        if (box == null || uprightWidth <= 0 || uprightHeight <= 0) {
+                                                            true
+                                                        } else {
+                                                            val cx = box.centerX()
+                                                            val cy = box.centerY()
+                                                            cx in roiLeft..roiRight && cy in roiTop..roiBottom
+                                                        }
                                                     }
                                                 }.map { it.text }
                                             }
@@ -369,5 +383,126 @@ fun CameraBarcodeScanner(
                 )
             }
         }
+    }
+}
+
+// --- Spine OCR YUV Cropping Helpers ---
+
+private const val SPINE_ROI_LEFT = 0.05f
+private const val SPINE_ROI_RIGHT = 0.95f
+private const val SPINE_ROI_TOP = 0.24f
+private const val SPINE_ROI_BOTTOM = 0.64f
+
+/** Even-aligned sub-rectangle in raw camera sensor pixel coordinates. */
+internal data class SensorCropRect(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int
+)
+
+/**
+ * Maps the normalized upright spine viewfinder band ([SPINE_ROI_LEFT]..[SPINE_ROI_RIGHT],
+ * [SPINE_ROI_TOP]..[SPINE_ROI_BOTTOM]) back into raw sensor coordinates for [rotationDegrees],
+ * aligning origin and dimensions to even pixel boundaries required by 4:2:0 chroma subsampling.
+ */
+internal fun computeSpineSensorCropRect(
+    sensorWidth: Int,
+    sensorHeight: Int,
+    rotationDegrees: Int
+): SensorCropRect? {
+    if (sensorWidth < 4 || sensorHeight < 4) return null
+    val (sxMin, sxMax, syMin, syMax) = when (((rotationDegrees % 360) + 360) % 360) {
+        0 -> floatArrayOf(SPINE_ROI_LEFT, SPINE_ROI_RIGHT, SPINE_ROI_TOP, SPINE_ROI_BOTTOM)
+        90 -> floatArrayOf(SPINE_ROI_TOP, SPINE_ROI_BOTTOM, 1f - SPINE_ROI_RIGHT, 1f - SPINE_ROI_LEFT)
+        180 -> floatArrayOf(1f - SPINE_ROI_RIGHT, 1f - SPINE_ROI_LEFT, 1f - SPINE_ROI_BOTTOM, 1f - SPINE_ROI_TOP)
+        270 -> floatArrayOf(1f - SPINE_ROI_BOTTOM, 1f - SPINE_ROI_TOP, SPINE_ROI_LEFT, SPINE_ROI_RIGHT)
+        else -> return null
+    }
+    val left = ((sensorWidth * sxMin).toInt().coerceIn(0, sensorWidth - 2)) and 1.inv()
+    val top = ((sensorHeight * syMin).toInt().coerceIn(0, sensorHeight - 2)) and 1.inv()
+    val right = (((sensorWidth * sxMax).toInt().coerceIn(left + 2, sensorWidth)) and 1.inv())
+        .coerceAtLeast(left + 2)
+    val bottom = (((sensorHeight * syMax).toInt().coerceIn(top + 2, sensorHeight)) and 1.inv())
+        .coerceAtLeast(top + 2)
+    val cropW = (right - left).coerceAtMost(sensorWidth - left) and 1.inv()
+    val cropH = (bottom - top).coerceAtMost(sensorHeight - top) and 1.inv()
+    if (cropW < 2 || cropH < 2) return null
+    return SensorCropRect(left = left, top = top, width = cropW, height = cropH)
+}
+
+/**
+ * Extracts only the spine viewfinder ROI from a `YUV_420_888` camera [mediaImage] into a reused
+ * NV21 byte buffer and wraps it as an ML Kit [InputImage], avoiding running text detection over
+ * ~64% of background pixels outside the viewfinder. Returns `null` to fall back to the full frame
+ * if the camera uses a non-standard image format or stride layout.
+ */
+private fun buildCroppedSpineOcrInputImage(
+    mediaImage: Image,
+    rotationDegrees: Int,
+    reusableBuffer: AtomicReference<ByteArray?>
+): InputImage? {
+    if (mediaImage.format != ImageFormat.YUV_420_888 || mediaImage.planes.size < 3) return null
+    val crop = computeSpineSensorCropRect(mediaImage.width, mediaImage.height, rotationDegrees) ?: return null
+    return try {
+        val ySize = crop.width * crop.height
+        val totalBytes = ySize + (ySize / 2)
+        val nv21 = reusableBuffer.get()?.takeIf { it.size == totalBytes }
+            ?: ByteArray(totalBytes).also { reusableBuffer.set(it) }
+
+        val yPlane = mediaImage.planes[0]
+        val uPlane = mediaImage.planes[1]
+        val vPlane = mediaImage.planes[2]
+        val yBuf = yPlane.buffer.duplicate()
+        val uBuf = uPlane.buffer.duplicate()
+        val vBuf = vPlane.buffer.duplicate()
+
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        var dst = 0
+        if (yPixelStride == 1) {
+            for (row in 0 until crop.height) {
+                yBuf.position((crop.top + row) * yRowStride + crop.left)
+                yBuf.get(nv21, dst, crop.width)
+                dst += crop.width
+            }
+        } else {
+            for (row in 0 until crop.height) {
+                val rowBase = (crop.top + row) * yRowStride
+                for (col in 0 until crop.width) {
+                    nv21[dst++] = yBuf.get(rowBase + (crop.left + col) * yPixelStride)
+                }
+            }
+        }
+
+        val uvWidth = crop.width / 2
+        val uvHeight = crop.height / 2
+        val uvStartRow = crop.top / 2
+        val uvStartCol = crop.left / 2
+        val uRowStride = uPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixelStride = vPlane.pixelStride
+
+        for (row in 0 until uvHeight) {
+            val uRowBase = (uvStartRow + row) * uRowStride
+            val vRowBase = (uvStartRow + row) * vRowStride
+            for (col in 0 until uvWidth) {
+                val uvCol = uvStartCol + col
+                // NV21 interleaves V then U for each 2x2 luma block.
+                nv21[dst++] = vBuf.get(vRowBase + uvCol * vPixelStride)
+                nv21[dst++] = uBuf.get(uRowBase + uvCol * uPixelStride)
+            }
+        }
+
+        InputImage.fromByteArray(
+            nv21,
+            crop.width,
+            crop.height,
+            rotationDegrees,
+            InputImage.IMAGE_FORMAT_NV21
+        )
+    } catch (_: Exception) {
+        null
     }
 }

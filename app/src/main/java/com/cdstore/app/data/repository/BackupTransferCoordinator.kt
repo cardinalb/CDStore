@@ -19,6 +19,7 @@ import com.cdstore.app.data.local.CdDao
 import com.cdstore.app.data.local.CdEntity
 import com.cdstore.app.data.local.CdPhotoEntity
 import com.cdstore.app.data.local.CdWithTracks
+import com.cdstore.app.data.local.MergedCdUpdate
 import com.cdstore.app.data.local.PlayHistoryEntity
 import com.cdstore.app.data.media.FileMediaStorage
 import com.cdstore.app.data.media.MediaCategory
@@ -429,6 +430,10 @@ class BackupTransferCoordinator(
         val toInsert = ArrayList<CdWithTracks>(items.size)
         // Re-indexes play history from parsed item positions to compacted `toInsert` positions.
         val remappedHistory = LinkedHashMap<Int, List<PlayHistoryEntity>>()
+        // Accumulates merged CD updates and new play events so MERGE_EXISTING commits in one transaction.
+        val mergedUpdatesByCdId = LinkedHashMap<Long, MergedCdUpdate>()
+        val mergedPlayHistory = ArrayList<PlayHistoryEntity>()
+        val mergeTimestamp = System.currentTimeMillis()
         var skippedDuplicates = 0
         var updatedExisting = 0
 
@@ -484,17 +489,24 @@ class BackupTransferCoordinator(
                             val newEvents = incomingEvents.filter { knownTimes.add(it.playedAtEpochMs) }
                                 .map { it.copy(id = 0L, cdId = matchedExistingId) }
 
-                            if (merged != currentFull || newEvents.isNotEmpty()) {
-                                if (merged != currentFull) {
-                                    cdDao.updateCdWithTracksAndPhotos(
-                                        merged.cd.copy(updatedAtEpochMs = System.currentTimeMillis()),
-                                        merged.tracks,
-                                        merged.photos
+                            val tracksChanged = merged.tracks != currentFull.tracks
+                            val photosChanged = merged.photos != currentFull.photos
+                            val recordChanged = merged.cd != currentFull.cd || tracksChanged || photosChanged
+                            if (recordChanged || newEvents.isNotEmpty()) {
+                                if (recordChanged) {
+                                    val previous = mergedUpdatesByCdId[matchedExistingId]
+                                    mergedUpdatesByCdId[matchedExistingId] = MergedCdUpdate(
+                                        cd = merged.cd.copy(updatedAtEpochMs = mergeTimestamp),
+                                        tracks = merged.tracks,
+                                        photos = merged.photos,
+                                        // Preserve any prior track/photo dirty flag if the same CD merged twice in one file.
+                                        updateTracks = (previous?.updateTracks == true) || tracksChanged,
+                                        updatePhotos = (previous?.updatePhotos == true) || photosChanged
                                     )
                                     existingFullById[matchedExistingId] = merged
                                 }
                                 if (newEvents.isNotEmpty()) {
-                                    cdDao.insertPlayHistoryBatch(newEvents)
+                                    mergedPlayHistory.addAll(newEvents)
                                 }
                                 updatedExisting++
                             } else {
@@ -528,6 +540,13 @@ class BackupTransferCoordinator(
             parsed.playHistoryByItemIndex[originalIndex]?.takeIf { it.isNotEmpty() }?.let { events ->
                 remappedHistory[targetIndex] = events
             }
+        }
+
+        if (mergedUpdatesByCdId.isNotEmpty() || mergedPlayHistory.isNotEmpty()) {
+            cdDao.applyMergedUpdatesTransaction(
+                updates = mergedUpdatesByCdId.values.toList(),
+                newPlayHistory = mergedPlayHistory
+            )
         }
 
         if (toInsert.isNotEmpty()) {

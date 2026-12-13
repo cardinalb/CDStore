@@ -308,7 +308,7 @@ internal fun RandomCdDialog(
                 if (picked != null) {
                     val cd = picked
                     val localCover = remember(cd.localCoverFileName) {
-                        cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+                        cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
                     }
                     AlbumCoverImage(
                         coverArtUrl = cd.coverArtUrl,

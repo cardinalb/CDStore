@@ -338,7 +338,11 @@ object CollageGenerator {
             }
             BitmapFactory.decodeFile(
                 file.absolutePath,
-                BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    // Opaque JPEG covers need no alpha channel; RGB_565 halves temporary tile RAM.
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
             )
         } catch (_: Exception) {
             null

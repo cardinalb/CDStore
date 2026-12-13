@@ -126,21 +126,26 @@ class CollectionViewModel(
         .distinctUntilChanged()
         .debounce { query -> if (query.isEmpty()) 0L else 150L }
 
-    // Combines structured filter facets with the debounced query and queries SQLite FTS4 (with fallback)
-    // for CDs matching track titles. mapLatest cancels any in-flight DB lookup if the query changes.
+    // Query SQLite FTS4 (with fallback) only when the debounced text query itself changes—never when
+    // the user toggles sort order, grouping, or non-query filter chips. mapLatest cancels stale lookups.
+    private val queryAndTrackHitsFlow = debouncedQueryFlow
+        .mapLatest { query ->
+            val trackCdIds = if (query.isNotEmpty()) {
+                repository.findCdIdsMatchingTrackTitle(query)
+            } else {
+                emptySet()
+            }
+            query to trackCdIds
+        }
+        .flowOn(Dispatchers.IO)
+
+    // Combines structured filter facets with the latest query and cached track-title hit IDs.
     private val effectiveFilterAndTrackHitsFlow = combine(
         nonQueryFilterFlow,
-        debouncedQueryFlow
-    ) { baseFilter, query ->
-        baseFilter.copy(query = query)
-    }.mapLatest { filter ->
-        val trackCdIds = if (filter.query.isNotEmpty()) {
-            repository.findCdIdsMatchingTrackTitle(filter.query)
-        } else {
-            emptySet()
-        }
-        filter to trackCdIds
-    }.flowOn(Dispatchers.IO)
+        queryAndTrackHitsFlow
+    ) { baseFilter, (query, trackCdIds) ->
+        baseFilter.copy(query = query) to trackCdIds
+    }
 
     /** Filtered, sorted, and optionally grouped collection state kept warm for 5s across config changes. */
     val uiState: StateFlow<CollectionUiState> = combine(
@@ -442,19 +447,13 @@ class CollectionViewModel(
             }
             val rawGenre = cd.genre
             if (!rawGenre.isNullOrBlank()) {
-                for (part in rawGenre.split(',')) {
-                    val trimmed = part.trim()
-                    if (trimmed.isNotEmpty()) {
-                        genresByKey.putIfAbsent(trimmed.lowercase(), trimmed)
-                    }
+                forEachCsvToken(rawGenre) { token ->
+                    genresByKey.putIfAbsent(token.lowercase(), token)
                 }
             }
             if (cd.tags.isNotBlank()) {
-                for (part in cd.tags.split(',')) {
-                    val trimmed = part.trim()
-                    if (trimmed.isNotEmpty()) {
-                        tagsByKey.putIfAbsent(trimmed.lowercase(), trimmed)
-                    }
+                forEachCsvToken(cd.tags) { token ->
+                    tagsByKey.putIfAbsent(token.lowercase(), token)
                 }
             }
         }
@@ -470,6 +469,23 @@ class CollectionViewModel(
             availableGenres = genresByKey.values.sortedWith(String.CASE_INSENSITIVE_ORDER),
             availableTags = tagsByKey.values.sortedWith(String.CASE_INSENSITIVE_ORDER)
         )
+    }
+
+    /** Allocation-free comma-separated token scanner avoiding intermediate `String.split` lists. */
+    private inline fun forEachCsvToken(raw: String, action: (String) -> Unit) {
+        var start = 0
+        val len = raw.length
+        while (start <= len) {
+            val comma = raw.indexOf(',', start).let { if (it == -1) len else it }
+            var tokenStart = start
+            var tokenEnd = comma
+            while (tokenStart < tokenEnd && raw[tokenStart].isWhitespace()) tokenStart++
+            while (tokenEnd > tokenStart && raw[tokenEnd - 1].isWhitespace()) tokenEnd--
+            if (tokenEnd > tokenStart) {
+                action(raw.substring(tokenStart, tokenEnd))
+            }
+            start = comma + 1
+        }
     }
 
     companion object {

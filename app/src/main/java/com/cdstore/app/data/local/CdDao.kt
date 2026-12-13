@@ -11,6 +11,15 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+/** Batched update payload for a single merged CD during [CdDao.applyMergedUpdatesTransaction]. */
+data class MergedCdUpdate(
+    val cd: CdEntity,
+    val tracks: List<TrackEntity>,
+    val photos: List<CdPhotoEntity>,
+    val updateTracks: Boolean,
+    val updatePhotos: Boolean
+)
+
 /**
  * Room Data Access Object for all tables in [CdDatabase] (`cds`, `tracks`, `tracks_fts`,
  * `cd_photos`, `play_history`, `portfolio_snapshots`, and `pending_scans`).
@@ -487,6 +496,30 @@ interface CdDao {
         )
         for (chunk in removedIds.chunked(500)) {
             deleteCdsByIds(chunk)
+        }
+    }
+
+    /**
+     * Commits all merged CD updates and newly deduplicated play-history rows in a single SQLite
+     * transaction during `MERGE_EXISTING` restores, skipping track/photo table rewrites (and
+     * `tracks_fts` trigger churn) whenever child lists did not change.
+     */
+    @Transaction
+    suspend fun applyMergedUpdatesTransaction(
+        updates: List<MergedCdUpdate>,
+        newPlayHistory: List<PlayHistoryEntity>
+    ) {
+        for (update in updates) {
+            updateCdWithTracksAndPhotos(
+                cd = update.cd,
+                tracks = update.tracks,
+                photos = update.photos,
+                updateTracks = update.updateTracks,
+                updatePhotos = update.updatePhotos
+            )
+        }
+        if (newPlayHistory.isNotEmpty()) {
+            insertPlayHistoryBatch(newPlayHistory)
         }
     }
 

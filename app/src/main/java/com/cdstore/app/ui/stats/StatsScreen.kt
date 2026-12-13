@@ -445,7 +445,7 @@ fun StatsScreen(
                         stats.mostPlayed.forEach { item ->
                             val cd = item.cd
                             val cover = remember(cd.localCoverFileName) {
-                                cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+                                cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
                             }
                             Row(
                                 modifier = Modifier

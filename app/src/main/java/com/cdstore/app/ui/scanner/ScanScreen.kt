@@ -225,7 +225,7 @@ fun ScanScreen(
     }
 
     val localCoverResolver: ((String) -> java.io.File?)? = remember(mediaStore) {
-        mediaStore?.let { store -> { fileName -> store.resolveFile(MediaCategory.COVER, fileName) } }
+        mediaStore?.let { store -> { fileName -> store.resolveDisplayFile(MediaCategory.COVER, fileName) } }
     }
 
     // --- Top App Bar & Main Step Router ---

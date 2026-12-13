@@ -275,7 +275,7 @@ fun CdDetailScreen(
             sortedTracks.groupBy { it.discNumber }.entries.sortedBy { it.key }
         }
         val localCover = remember(cd.localCoverFileName) {
-            cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+            cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
         }
         val totalRuntime = remember(current.tracks) {
             BarcodeUtils.formatDuration(current.totalDurationMs)
@@ -1081,7 +1081,7 @@ fun CdDetailScreen(
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 items(sortedPhotos, key = { it.id }) { photo ->
                                     val file = remember(photo.fileName) {
-                                        mediaStore.resolveFile(MediaCategory.PHOTO, photo.fileName)
+                                        mediaStore.resolveDisplayFile(MediaCategory.PHOTO, photo.fileName)
                                     }
                                     Column(
                                         modifier = Modifier

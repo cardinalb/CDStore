@@ -22,8 +22,35 @@ enum class MediaCategory(val folderName: String) {
  * restore, and orphan-cleanup logic can also be exercised with unit-test directories.
  */
 interface MediaStorage {
-    /** Resolves a validated child [File] inside the directory for [category]. */
+    /**
+     * Resolves a validated child [File] inside the directory for [category] with canonical symlink
+     * verification (suitable for background I/O operations).
+     */
     fun resolveFile(category: MediaCategory, fileName: String): File
+
+    /**
+     * Lightweight, syscall-free path resolution for UI display (e.g., passing a [File] to Coil on
+     * the Main thread). Sanitizes [fileName] to a single basename so it cannot escape [category]
+     * without invoking blocking `realpath()`/`canonicalFile` disk syscalls during scrolling.
+     */
+    fun resolveDisplayFile(category: MediaCategory, fileName: String): File =
+        resolveFile(category, fileName)
+
+    /**
+     * Optional directory on the same filesystem as live media storage where multi-file restores
+     * (such as ZIP imports) can stage extracted files before committing them via [moveFileInto].
+     */
+    fun stagingBaseDir(): File? = null
+
+    /**
+     * Moves [sourceFile] into [category] under a sanitized [fileName], preferring an O(1) atomic
+     * rename when both paths live on the same filesystem and falling back to streaming copy.
+     */
+    fun moveFileInto(category: MediaCategory, fileName: String, sourceFile: File): String {
+        return sourceFile.inputStream().buffered().use { input ->
+            writeStream(category, fileName, input)
+        }
+    }
 
     /** Returns `true` if [fileName] exists in [category] as a non-empty regular file. */
     fun exists(category: MediaCategory, fileName: String): Boolean
@@ -59,10 +86,20 @@ open class FileMediaStorage(
     private val photosDir = File(mediaRootDir, MediaCategory.PHOTO.folderName)
     private val coversDir = File(mediaRootDir, MediaCategory.COVER.folderName)
 
+    // Cache canonical directory paths lazily so safeChildFile avoids re-canonicalizing the parent
+    // directory on every I/O call.
+    private val canonicalPhotosDir: File by lazy { photosDir.canonicalFile }
+    private val canonicalCoversDir: File by lazy { coversDir.canonicalFile }
+
     /** Returns the directory corresponding to [category] without creating it on disk. */
     protected fun categoryDir(category: MediaCategory): File = when (category) {
         MediaCategory.PHOTO -> photosDir
         MediaCategory.COVER -> coversDir
+    }
+
+    private fun canonicalCategoryDir(category: MediaCategory): File = when (category) {
+        MediaCategory.PHOTO -> canonicalPhotosDir
+        MediaCategory.COVER -> canonicalCoversDir
     }
 
     /** Returns the directory for [category], creating parent directories if needed. */
@@ -76,15 +113,14 @@ open class FileMediaStorage(
 
     /**
      * Resolves a direct child of [dir] after sanitizing [fileName] and verifying via
-     * [File.getCanonicalFile] that the resolved target cannot escape [dir].
+     * [File.getCanonicalFile] that the resolved target cannot escape [canonicalDir].
      *
-     * @throws SecurityException if canonical path resolution escapes [dir].
+     * @throws SecurityException if canonical path resolution escapes [canonicalDir].
      */
-    private fun safeChildFile(dir: File, fileName: String): File {
+    private fun safeChildFile(dir: File, canonicalDir: File, fileName: String): File {
         val safeName = sanitizeFileName(fileName)
         val target = File(dir, safeName)
         // Verify canonical parent equality to block path traversal and symlink escapes.
-        val canonicalDir = dir.canonicalFile
         val canonicalTarget = target.canonicalFile
         if (canonicalTarget.parentFile != canonicalDir) {
             throw SecurityException("Invalid media file path: $fileName")
@@ -93,7 +129,46 @@ open class FileMediaStorage(
     }
 
     override fun resolveFile(category: MediaCategory, fileName: String): File {
-        return safeChildFile(categoryDir(category), fileName)
+        return safeChildFile(categoryDir(category), canonicalCategoryDir(category), fileName)
+    }
+
+    override fun resolveDisplayFile(category: MediaCategory, fileName: String): File {
+        val dir = categoryDir(category)
+        val safeName = sanitizeFileName(fileName)
+        val target = File(dir, safeName)
+        // Lexical containment check requires zero filesystem syscalls while preserving path-traversal safety.
+        val normalizedParent = target.toPath().normalize().parent
+        val normalizedDir = dir.toPath().normalize()
+        if (normalizedParent != normalizedDir) {
+            throw SecurityException("Invalid media file path: $fileName")
+        }
+        return target
+    }
+
+    override fun stagingBaseDir(): File {
+        if (!mediaRootDir.exists()) {
+            mediaRootDir.mkdirs()
+        }
+        return mediaRootDir
+    }
+
+    override fun moveFileInto(category: MediaCategory, fileName: String, sourceFile: File): String {
+        val safeName = sanitizeFileName(fileName)
+        val dir = ensureCategoryDir(category)
+        val target = safeChildFile(dir, canonicalCategoryDir(category), safeName)
+        if (target.exists()) {
+            target.delete()
+        }
+        // Fast path: O(1) atomic rename when staging and live storage share the same filesystem.
+        if (sourceFile.renameTo(target)) {
+            return safeName
+        }
+        return sourceFile.inputStream().buffered().use { input ->
+            target.outputStream().buffered().use { out ->
+                input.copyTo(out)
+            }
+            safeName
+        }
     }
 
     override fun exists(category: MediaCategory, fileName: String): Boolean {
@@ -117,14 +192,14 @@ open class FileMediaStorage(
 
     override fun writeBytes(category: MediaCategory, fileName: String, bytes: ByteArray): String {
         val safeName = sanitizeFileName(fileName)
-        val target = safeChildFile(ensureCategoryDir(category), safeName)
+        val target = safeChildFile(ensureCategoryDir(category), canonicalCategoryDir(category), safeName)
         target.writeBytes(bytes)
         return safeName
     }
 
     override fun writeStream(category: MediaCategory, fileName: String, input: InputStream): String {
         val safeName = sanitizeFileName(fileName)
-        val target = safeChildFile(ensureCategoryDir(category), safeName)
+        val target = safeChildFile(ensureCategoryDir(category), canonicalCategoryDir(category), safeName)
         target.outputStream().buffered().use { out ->
             input.copyTo(out)
         }

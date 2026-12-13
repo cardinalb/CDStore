@@ -260,7 +260,7 @@ fun AddEditCdScreen(
             }
         }
         val localCoverResolver: (String) -> java.io.File? = remember(mediaStore) {
-            { fileName -> mediaStore.resolveFile(MediaCategory.COVER, fileName) }
+            { fileName -> mediaStore.resolveDisplayFile(MediaCategory.COVER, fileName) }
         }
 
         Box(
@@ -297,7 +297,7 @@ fun AddEditCdScreen(
             // --- Cover Art & Primary Metadata ---
             // Cover art is tappable to pick and crop a square local cover.
             val localCoverFile = remember(uiState.localCoverFileName) {
-                uiState.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+                uiState.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -433,7 +433,7 @@ fun AddEditCdScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(uiState.photos, key = { it.key }) { photo ->
                             val photoFile = remember(photo.fileName) {
-                                mediaStore.resolveFile(MediaCategory.PHOTO, photo.fileName)
+                                mediaStore.resolveDisplayFile(MediaCategory.PHOTO, photo.fileName)
                             }
                             Card(
                                 shape = RoundedCornerShape(12.dp),

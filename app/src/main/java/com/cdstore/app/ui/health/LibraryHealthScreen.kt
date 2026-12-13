@@ -529,7 +529,7 @@ private fun HealthCdRow(
 ) {
     val cd = summary.cd
     val localCover = remember(cd.localCoverFileName) {
-        cd.localCoverFileName?.let { mediaStore.resolveFile(MediaCategory.COVER, it) }
+        cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
     }
     Row(
         modifier = modifier

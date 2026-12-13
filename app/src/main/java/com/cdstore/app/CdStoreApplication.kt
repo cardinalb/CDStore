@@ -19,6 +19,11 @@ import com.cdstore.app.data.remote.UserAgentPreferences
 import com.cdstore.app.data.repository.CdRepository
 import com.cdstore.app.util.UrlSafety
 import com.cdstore.app.widget.CdStoreWidgetProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Cache
@@ -140,6 +145,11 @@ class CdStoreApplication : Application(), ImageLoaderFactory {
 
     // --- Lookup Draft Handoff ---
 
+    // Single-threaded IO dispatcher keeps best-effort cache writes/deletes strictly ordered (FIFO)
+    // without blocking the Main thread during navigation transitions.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val draftIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
     private val draftJson = Json { ignoreUnknownKeys = true }
 
     private val pendingDraftFile: File
@@ -174,14 +184,17 @@ class CdStoreApplication : Application(), ImageLoaderFactory {
         set(value) {
             cachedPendingLookupDraft = value
             val file = pendingDraftFile
-            try {
-                if (value == null) {
-                    file.delete()
-                } else {
-                    file.writeText(draftJson.encodeToString(value), Charsets.UTF_8)
+            // Persist/delete off the Main thread; cachedPendingLookupDraft serves the live process immediately.
+            draftIoScope.launch {
+                try {
+                    if (value == null) {
+                        file.delete()
+                    } else {
+                        file.writeText(draftJson.encodeToString(value), Charsets.UTF_8)
+                    }
+                } catch (_: Exception) {
+                    // Best-effort disk persistence; in-memory cache remains valid for the live process.
                 }
-            } catch (_: Exception) {
-                // Best-effort disk persistence; in-memory cache remains valid for the live process.
             }
         }
 

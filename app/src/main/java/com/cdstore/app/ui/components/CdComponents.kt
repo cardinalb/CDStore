@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -67,6 +68,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.cdstore.app.data.local.CdCondition
 import com.cdstore.app.data.local.CdEntity
 import com.cdstore.app.ui.theme.StarAmber
@@ -92,10 +95,10 @@ fun AlbumCoverImage(
     localCoverFile: File? = null,
     cornerRadius: Dp = 10.dp
 ) {
+    val context = LocalContext.current
     val safeRemoteUrl = remember(coverArtUrl) { UrlSafety.sanitizeHttpsUrl(coverArtUrl) }
     var localLoadFailed by remember(localCoverFile, safeRemoteUrl) { mutableStateOf(false) }
     var remoteLoadFailed by remember(localCoverFile, safeRemoteUrl) { mutableStateOf(false) }
-    var isLoaded by remember(localCoverFile, safeRemoteUrl) { mutableStateOf(false) }
 
     // Avoid synchronous File.exists() on the Main Thread: let Coil try localCoverFile on IO first,
     // seamlessly falling back to validated HTTPS coverArtUrl if the local file is missing or unreadable.
@@ -105,6 +108,17 @@ fun AlbumCoverImage(
         safeRemoteUrl != null && !remoteLoadFailed -> safeRemoteUrl
         else -> null
     }
+    // Disable crossfade for already-local files so scrolling lists paint instantaneously, and use
+    // Precision.INEXACT so Coil can reuse cached bitmaps across compact, list, and grid sizes.
+    val imageRequest = remember(context, imageModel, usingLocal) {
+        imageModel?.let { data ->
+            ImageRequest.Builder(context)
+                .data(data)
+                .crossfade(!usingLocal)
+                .precision(Precision.INEXACT)
+                .build()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -113,22 +127,20 @@ fun AlbumCoverImage(
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
-        if (!isLoaded || imageModel == null) {
-            Icon(
-                imageVector = Icons.Filled.Album,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                modifier = Modifier.fillMaxSize(0.48f)
-            )
-        }
-        if (imageModel != null) {
+        // Keep the placeholder behind the opaque AsyncImage instead of toggling state on onSuccess,
+        // avoiding an extra recomposition of every visible card while scrolling.
+        Icon(
+            imageVector = Icons.Filled.Album,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.fillMaxSize(0.48f)
+        )
+        if (imageRequest != null) {
             AsyncImage(
-                model = imageModel,
+                model = imageRequest,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                onSuccess = { isLoaded = true },
                 onError = {
-                    isLoaded = false
                     if (usingLocal) {
                         localLoadFailed = true
                     } else {
