@@ -162,11 +162,26 @@ object LibraryHealthEngine {
         )
     }
 
-    /** Normalizes text to lowercase alphanumeric words so punctuation/spacing differences still match. */
+    /**
+     * Normalizes text in a single allocation-light pass to lowercase ASCII alphanumeric words
+     * separated by single spaces so punctuation and spacing differences still match as duplicates.
+     */
     private fun normalizeForDup(raw: String): String {
-        return raw.trim().lowercase().replace(NON_ALNUM_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim()
+        if (raw.isEmpty()) return ""
+        val sb = StringBuilder(raw.length)
+        var pendingSpace = false
+        for (i in 0 until raw.length) {
+            val ch = raw[i].lowercaseChar()
+            if ((ch in 'a'..'z') || (ch in '0'..'9')) {
+                if (pendingSpace && sb.isNotEmpty()) {
+                    sb.append(' ')
+                }
+                sb.append(ch)
+                pendingSpace = false
+            } else {
+                pendingSpace = true
+            }
+        }
+        return sb.toString()
     }
-
-    private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
-    private val MULTI_SPACE_REGEX = Regex("\\s+")
 }

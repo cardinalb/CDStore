@@ -25,6 +25,9 @@ import com.cdstore.app.data.remote.MusicBrainzClient
 import com.cdstore.app.util.DateUtils
 import com.cdstore.app.util.UrlSafety
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -110,10 +113,19 @@ class LibraryMaintenanceService(
                 val existingCaptions = cdDao.getPhotosForCd(cdId)
                     .map { it.caption.lowercase() }
                     .toMutableSet()
+                // Download up to 4 supplementary artwork files concurrently, then assign captions in
+                // original artwork order so disambiguated suffixes ("Booklet 2", ...) stay deterministic.
+                val downloadedFiles = coroutineScope {
+                    artworks.map { art ->
+                        async(Dispatchers.IO) {
+                            currentCoroutineContext().ensureActive()
+                            art to mediaStore.downloadImageAsPhoto(art.imageUrl)
+                        }
+                    }.awaitAll()
+                }
                 val newPhotos = mutableListOf<CdPhotoEntity>()
-                for (art in artworks) {
-                    currentCoroutineContext().ensureActive()
-                    val savedFile = mediaStore.downloadImageAsPhoto(art.imageUrl) ?: continue
+                for ((art, savedFile) in downloadedFiles) {
+                    if (savedFile == null) continue
                     var caption = art.typeLabel
                     if (caption.lowercase() in existingCaptions) {
                         var suffix = 2
@@ -270,15 +282,27 @@ class LibraryMaintenanceService(
                 onCheckpoint(lastProcessedId)
             }
 
+            // Only re-query Room if metadata enrichment actually added new URLs/MBIDs; otherwise reuse loaded rows.
+            val refreshedAllCds = if (metadataUpdated > 0 && !timedOut) {
+                cdDao.getAllCdsOnly()
+            } else {
+                null
+            }
             val coversCached = if (refreshMetadata && !timedOut) {
                 currentCoroutineContext().ensureActive()
-                backupCoordinator.downloadMissingCovers(cdDao.getAllCdsOnly(), onProgress)
+                backupCoordinator.downloadMissingCovers(refreshedAllCds ?: owned, onProgress)
             } else {
                 0
             }
 
             if (!timedOut) {
-                for (cd in valueTargets) {
+                val refreshedValueTargets = if (canRefreshValues && refreshedAllCds != null) {
+                    val refreshedById = refreshedAllCds.associateBy { it.id }
+                    valueTargets.map { refreshedById[it.id] ?: it }
+                } else {
+                    valueTargets
+                }
+                for (cd in refreshedValueTargets) {
                     currentCoroutineContext().ensureActive()
                     if (System.currentTimeMillis() - startTimeMs >= maxDurationMs) {
                         timedOut = true

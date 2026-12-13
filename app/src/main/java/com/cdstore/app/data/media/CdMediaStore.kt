@@ -98,7 +98,11 @@ class CdMediaStore(
                 BitmapFactory.decodeStream(
                     decodeStream,
                     null,
-                    BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        // Output is an opaque JPEG; RGB_565 halves peak bitmap RAM on high-MP photos.
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
                 )
             } ?: return@withContext null
 
@@ -189,9 +193,8 @@ class CdMediaStore(
                     if (isAlreadyCompactJpeg) {
                         writeBytes(category, fileName, bytes)
                     } else {
-                        val normalized = normalizeAndCompressImage(bytes, maxDim)
+                        normalizeAndSaveImage(bytes, bounds, orientation, maxDim, category, fileName)
                             ?: return@executeCancellable null
-                        writeBytes(category, fileName, normalized)
                     }
                 }
             } catch (ce: CancellationException) {
@@ -273,7 +276,8 @@ class CdMediaStore(
 
     /**
      * Recursively clears disposable app caches (`image_cache`, `mb_http_cache`, `exports`, `camera`)
-     * without touching persistent covers/photos, returning approximate bytes freed.
+     * in a single filesystem walk without touching persistent covers/photos, returning approximate
+     * bytes freed.
      */
     override fun clearAppCaches(): Long {
         val dirs = listOf("image_cache", "mb_http_cache", "exports", "camera")
@@ -281,11 +285,25 @@ class CdMediaStore(
         for (name in dirs) {
             val dir = File(context.cacheDir, name)
             if (dir.exists()) {
-                freed += dirSizeBytes(dir)
-                dir.deleteRecursively()
+                freed += deleteRecursivelyCountingBytes(dir)
             }
         }
         return freed
+    }
+
+    private fun deleteRecursivelyCountingBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) {
+            val len = file.length()
+            file.delete()
+            return len
+        }
+        var total = 0L
+        file.listFiles()?.forEach { child ->
+            total += deleteRecursivelyCountingBytes(child)
+        }
+        file.delete()
+        return total
     }
 
     private fun dirSizeBytes(file: File): Long {
@@ -436,32 +454,27 @@ class CdMediaStore(
     }
 
     /**
-     * Subsamples, EXIF-orients, downscales to [maxDimension], and JPEG-encodes raw downloaded
-     * image bytes, recycling every allocated [Bitmap] in a `finally` block.
+     * Subsamples, EXIF-orients, downscales to [maxDimension], and streams JPEG directly to disk
+     * under [category]/[fileName] (avoiding an extra `ByteArrayOutputStream` copy in RAM).
      */
-    private fun normalizeAndCompressImage(rawBytes: ByteArray, maxDimension: Int): ByteArray? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+    private fun normalizeAndSaveImage(
+        rawBytes: ByteArray,
+        bounds: BitmapFactory.Options,
+        orientation: Int,
+        maxDimension: Int,
+        category: MediaCategory,
+        fileName: String
+    ): String? {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
         val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension * 2)
-        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            // Target format is opaque JPEG; RGB_565 halves temporary bitmap allocation.
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOptions)
             ?: return null
-
-        val orientation = readExifOrientation(rawBytes)
-        val oriented = applyExifOrientation(orientation, decoded)
-        val scaled = scaleDownIfNeeded(oriented, maxDimension)
-
-        val out = ByteArrayOutputStream()
-        try {
-            scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-        } finally {
-            if (scaled !== oriented) scaled.recycle()
-            if (oriented !== decoded) oriented.recycle()
-            decoded.recycle()
-        }
-        return out.toByteArray()
+        return compressAndSaveBitmap(decoded, orientation, maxDimension, category, fileName)
     }
 
     private fun readExifOrientation(rawBytes: ByteArray): Int = try {

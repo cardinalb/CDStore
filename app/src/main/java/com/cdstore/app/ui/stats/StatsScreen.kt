@@ -5,7 +5,6 @@ package com.cdstore.app.ui.stats
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -585,7 +585,9 @@ private fun BarChartCard(
     bars: List<StatBar>,
     onBarClick: ((StatBar) -> Unit)? = null
 ) {
-    val maxCount = (bars.maxOfOrNull { it.count } ?: 1).coerceAtLeast(1)
+    val maxCount = remember(bars) {
+        (bars.maxOfOrNull { it.count } ?: 1).coerceAtLeast(1)
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -710,8 +712,11 @@ private fun ValueHistoryChartCard(snapshots: List<PortfolioSnapshotEntity>) {
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
-            val maxVal = snapshots.maxOf { maxOf(it.totalEstimatedValue, it.totalSpent) }.coerceAtLeast(1.0)
-            val minVal = snapshots.minOf { minOf(it.totalEstimatedValue, it.totalSpent) }.coerceAtLeast(0.0)
+            val (minVal, maxVal) = remember(snapshots) {
+                val max = snapshots.maxOf { maxOf(it.totalEstimatedValue, it.totalSpent) }.coerceAtLeast(1.0)
+                val min = snapshots.minOf { minOf(it.totalEstimatedValue, it.totalSpent) }.coerceAtLeast(0.0)
+                min to max
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -773,40 +778,50 @@ private fun ValueHistoryChartCard(snapshots: List<PortfolioSnapshotEntity>) {
                         color = MaterialTheme.colorScheme.outline
                     )
                 }
-                Canvas(
+                // Cache Path and Stroke objects across redraws; rebuild only when snapshots or bounds change.
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(120.dp)
                         .semantics { contentDescription = chartA11y }
-                ) {
-                    // Guard against zero range when all snapshots have identical spend and value.
-                    val range = (maxVal - minVal).coerceAtLeast(1.0)
+                        .drawWithCache {
+                            // Guard against zero range when all snapshots have identical spend and value.
+                            val range = (maxVal - minVal).coerceAtLeast(1.0)
+                            val spentStroke = Stroke(width = 4f, cap = StrokeCap.Round)
+                            val valueStroke = Stroke(width = 5f, cap = StrokeCap.Round)
 
-                    // Horizontal guide lines (top, middle, bottom)
-                    for (i in 0..2) {
-                        val y = size.height * (i / 2f)
-                        drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                    }
-
-                    // Projects snapshot indices linearly across X and values onto Y with 8px vertical
-                    // insets so round stroke caps do not clip at the top or bottom canvas edges.
-                    fun buildPath(selector: (PortfolioSnapshotEntity) -> Double): Path {
-                        val path = Path()
-                        snapshots.forEachIndexed { idx, snap ->
-                            val x = if (snapshots.size == 1) size.width / 2f else {
-                                size.width * (idx.toFloat() / (snapshots.size - 1).toFloat())
+                            // Projects snapshot indices linearly across X and values onto Y with 8px vertical
+                            // insets so round stroke caps do not clip at the top or bottom canvas edges.
+                            fun buildPath(selector: (PortfolioSnapshotEntity) -> Double): Path {
+                                val path = Path()
+                                snapshots.forEachIndexed { idx, snap ->
+                                    val x = if (snapshots.size == 1) {
+                                        size.width / 2f
+                                    } else {
+                                        size.width * (idx.toFloat() / (snapshots.size - 1).toFloat())
+                                    }
+                                    val norm = ((selector(snap) - minVal) / range).toFloat().coerceIn(0f, 1f)
+                                    val y = size.height - (norm * (size.height - 16f) + 8f)
+                                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                                }
+                                return path
                             }
-                            val norm = ((selector(snap) - minVal) / range).toFloat().coerceIn(0f, 1f)
-                            val y = size.height - (norm * (size.height - 16f) + 8f)
-                            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                        }
-                        return path
-                    }
 
-                    // Draw spend line first so the thicker estimated-value line remains foregrounded on overlap.
-                    drawPath(buildPath { it.totalSpent }, color = spendColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
-                    drawPath(buildPath { it.totalEstimatedValue }, color = lineColor, style = Stroke(width = 5f, cap = StrokeCap.Round))
-                }
+                            val spentPath = buildPath { it.totalSpent }
+                            val valuePath = buildPath { it.totalEstimatedValue }
+
+                            onDrawBehind {
+                                // Horizontal guide lines (top, middle, bottom)
+                                for (i in 0..2) {
+                                    val y = size.height * (i / 2f)
+                                    drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                                }
+                                // Draw spend line first so the thicker estimated-value line remains foregrounded on overlap.
+                                drawPath(spentPath, color = spendColor, style = spentStroke)
+                                drawPath(valuePath, color = lineColor, style = valueStroke)
+                            }
+                        }
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),

@@ -20,6 +20,7 @@ import com.cdstore.app.data.local.PendingScanEntity
 import com.cdstore.app.data.local.PlayHistoryEntity
 import com.cdstore.app.data.local.PortfolioSnapshotEntity
 import com.cdstore.app.data.local.TrackEntity
+import com.cdstore.app.data.local.WidgetStatsRow
 import com.cdstore.app.data.media.FileMediaStorage
 import com.cdstore.app.data.media.MediaCategory
 import com.cdstore.app.data.remote.DiscogsClient
@@ -481,6 +482,25 @@ internal class FakeCdDao : CdDao {
                 CdSummary(cd = cd, trackCount = tracks.value.count { it.cdId == cd.id })
             }
         }
+
+    override suspend fun getWidgetStats(): WidgetStatsRow {
+        val owned = cds.value.filter { !it.isWishlist }
+        return WidgetStatsRow(
+            ownedCount = owned.size,
+            totalDiscs = owned.sumOf { it.discCount.coerceAtLeast(1) },
+            totalEstimatedValue = owned.mapNotNull { it.estimatedValue }.takeIf { it.isNotEmpty() }?.sum(),
+            totalPurchasePrice = owned.mapNotNull { it.purchasePrice }.takeIf { it.isNotEmpty() }?.sum()
+        )
+    }
+
+    override suspend fun getOwnedCdById(id: Long): CdEntity? =
+        cds.value.firstOrNull { it.id == id && !it.isWishlist }
+
+    override suspend fun getRandomOwnedCdExcluding(excludeId: Long): CdEntity? =
+        cds.value.firstOrNull { !it.isWishlist && it.id != excludeId }
+
+    override suspend fun getAnyRandomOwnedCd(): CdEntity? =
+        cds.value.firstOrNull { !it.isWishlist }
 
     override fun observeAllCdsOnly(): Flow<List<CdEntity>> =
         cds.map { it.sortedByDescending { c -> c.addedAtEpochMs } }

@@ -141,11 +141,17 @@ fun ScanScreen(
 
     // --- Lifecycle, Permissions & Feedback Effects ---
 
-    // Guard ToneGenerator creation because some headless/emulator audio configs reject stream init
-    val toneGenerator = remember {
-        try {
-            ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
-        } catch (_: Exception) {
+    // Allocate ToneGenerator lazily only while scan audio feedback is enabled, releasing the
+    // native audio track immediately when muted or leaving the screen. Guard creation because
+    // some headless/emulator audio configs reject stream init.
+    val toneGenerator = remember(scanBeepEnabled) {
+        if (scanBeepEnabled) {
+            try {
+                ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
             null
         }
     }

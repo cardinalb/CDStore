@@ -28,6 +28,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -198,65 +200,52 @@ class GoogleDriveSyncClient(
         }
 
         // +2 accounts for the final JSON and CSV manifest uploads.
-        val totalSteps = newCovers.size + newPhotos.size + 2
+        val uploadQueue = ArrayList<Pair<MediaCategory, String>>(newCovers.size + newPhotos.size).apply {
+            for (coverName in newCovers) add(MediaCategory.COVER to coverName)
+            for (photoName in newPhotos) add(MediaCategory.PHOTO to photoName)
+        }
+        val totalSteps = uploadQueue.size + 2
         val completed = AtomicInteger(0)
         val uploadedImages = AtomicInteger(0)
-        val semaphore = Semaphore(TRANSFER_CONCURRENCY)
 
-        coroutineScope {
-            val coverJobs = newCovers.map { coverName ->
-                async {
-                    semaphore.withPermit {
-                        val bytes = mediaStorage.readBytes(MediaCategory.COVER, coverName)
-                        if (bytes != null) {
-                            val currentUploaded = uploadedImages.incrementAndGet()
-                            onProgress(
-                                DriveSyncProgress(
-                                    completed.get(),
-                                    totalSteps,
-                                    "Uploading cover art ($currentUploaded)..."
+        // Drain the upload queue with a fixed worker pool (<= TRANSFER_CONCURRENCY coroutines)
+        // instead of launching one suspended coroutine per image, and stream files directly from disk.
+        if (uploadQueue.isNotEmpty()) {
+            val nextIndex = AtomicInteger(0)
+            val workerCount = minOf(TRANSFER_CONCURRENCY, uploadQueue.size)
+            coroutineScope {
+                List(workerCount) {
+                    async {
+                        while (true) {
+                            val idx = nextIndex.getAndIncrement()
+                            if (idx >= uploadQueue.size) break
+                            val (category, fileName) = uploadQueue[idx]
+                            val parentId = if (category == MediaCategory.COVER) coversFolderId else photosFolderId
+                            val label = if (category == MediaCategory.COVER) "cover art" else "CD photo / screenshot"
+                            val contentBody = buildImageRequestBody(mediaStorage, category, fileName)
+                            if (contentBody != null) {
+                                val currentUploaded = uploadedImages.incrementAndGet()
+                                onProgress(
+                                    DriveSyncProgress(
+                                        completed.get(),
+                                        totalSteps,
+                                        "Uploading $label ($currentUploaded)..."
+                                    )
                                 )
-                            )
-                            uploadOrUpdateFile(
-                                accessToken = accessToken,
-                                existingFileId = null,
-                                fileName = coverName,
-                                mimeType = "image/jpeg",
-                                parentFolderId = coversFolderId,
-                                contentBytes = bytes
-                            )
-                        }
-                        completed.incrementAndGet()
-                    }
-                }
-            }
-            val photoJobs = newPhotos.map { photoName ->
-                async {
-                    semaphore.withPermit {
-                        val bytes = mediaStorage.readBytes(MediaCategory.PHOTO, photoName)
-                        if (bytes != null) {
-                            val currentUploaded = uploadedImages.incrementAndGet()
-                            onProgress(
-                                DriveSyncProgress(
-                                    completed.get(),
-                                    totalSteps,
-                                    "Uploading CD photo / screenshot ($currentUploaded)..."
+                                uploadOrUpdateFileBody(
+                                    accessToken = accessToken,
+                                    existingFileId = null,
+                                    fileName = fileName,
+                                    mimeType = "image/jpeg",
+                                    parentFolderId = parentId,
+                                    contentPart = contentBody
                                 )
-                            )
-                            uploadOrUpdateFile(
-                                accessToken = accessToken,
-                                existingFileId = null,
-                                fileName = photoName,
-                                mimeType = "image/jpeg",
-                                parentFolderId = photosFolderId,
-                                contentBytes = bytes
-                            )
+                            }
+                            completed.incrementAndGet()
                         }
-                        completed.incrementAndGet()
                     }
-                }
+                }.awaitAll()
             }
-            (coverJobs + photoJobs).awaitAll()
         }
 
         onProgress(DriveSyncProgress(completed.get(), totalSteps, "Uploading collection JSON & CSV backup..."))
@@ -512,6 +501,29 @@ class GoogleDriveSyncClient(
     }
 
     /**
+     * Builds an OkHttp [RequestBody] for a media image, streaming directly from disk via
+     * `File.asRequestBody` when file-backed (avoiding buffering full images in RAM) and falling
+     * back to [MediaStorage.readBytes] for in-memory test storages.
+     */
+    private fun buildImageRequestBody(
+        mediaStorage: MediaStorage,
+        category: MediaCategory,
+        fileName: String
+    ): RequestBody? {
+        val jpegMediaType = "image/jpeg".toMediaType()
+        val file = try {
+            mediaStorage.resolveFile(category, fileName)
+        } catch (_: Exception) {
+            null
+        }
+        if (file != null && file.exists() && file.isFile) {
+            return file.asRequestBody(jpegMediaType)
+        }
+        val bytes = mediaStorage.readBytes(category, fileName) ?: return null
+        return bytes.toRequestBody(jpegMediaType)
+    }
+
+    /**
      * Uploads file metadata and raw bytes in a single `multipart/related` request.
      * Uses `POST /files` with `parents` when creating a new file, or `PATCH /files/{id}` (omitting
      * `parents`, which Drive v3 rejects in PATCH bodies) when updating an existing file in place.
@@ -523,6 +535,22 @@ class GoogleDriveSyncClient(
         mimeType: String,
         parentFolderId: String,
         contentBytes: ByteArray
+    ): String = uploadOrUpdateFileBody(
+        accessToken = accessToken,
+        existingFileId = existingFileId,
+        fileName = fileName,
+        mimeType = mimeType,
+        parentFolderId = parentFolderId,
+        contentPart = contentBytes.toRequestBody(mimeType.toMediaType())
+    )
+
+    private suspend fun uploadOrUpdateFileBody(
+        accessToken: String,
+        existingFileId: String?,
+        fileName: String,
+        mimeType: String,
+        parentFolderId: String,
+        contentPart: RequestBody
     ): String {
         val metadataJson = if (existingFileId == null) {
             json.encodeToString(
@@ -535,7 +563,6 @@ class GoogleDriveSyncClient(
         }
         val metadataPart = metadataJson
             .toRequestBody("application/json; charset=UTF-8".toMediaType())
-        val contentPart = contentBytes.toRequestBody(mimeType.toMediaType())
 
         val multipartBody = MultipartBody.Builder()
             .setType("multipart/related".toMediaType())

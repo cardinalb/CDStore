@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,11 +23,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Label
@@ -80,6 +82,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -157,7 +160,7 @@ fun CdDetailScreen(
     var showTagsDialog by remember { mutableStateOf(false) }
     var showMoveWishlistDialog by remember { mutableStateOf(false) }
     var showLogPlayNoteDialog by remember { mutableStateOf(false) }
-    var previewImage by remember { mutableStateOf<Pair<Any, String>?>(null) }
+    var previewImage by remember { mutableStateOf<ImagePreviewRequest?>(null) }
 
     // --- One-Shot Side Effects ---
 
@@ -277,10 +280,46 @@ fun CdDetailScreen(
         val localCover = remember(cd.localCoverFileName) {
             cd.localCoverFileName?.let { mediaStore.resolveDisplayFile(MediaCategory.COVER, it) }
         }
+        val safeRemoteCover = remember(cd.coverArtUrl) {
+            UrlSafety.sanitizeHttpsUrl(cd.coverArtUrl)
+        }
         val totalRuntime = remember(current.tracks) {
             BarcodeUtils.formatDuration(current.totalDurationMs)
         }
         val parsedTags = remember(cd.tags) { cd.parsedTags() }
+        val links = remember(
+            cd.id,
+            cd.title,
+            cd.artist,
+            cd.musicBrainzReleaseId,
+            cd.discogsReleaseId,
+            cd.barcode
+        ) {
+            ExternalLinks.buildLinksForCd(cd)
+        }
+        val detailsRows = remember(
+            cd.barcode,
+            cd.label,
+            cd.catalogNumber,
+            cd.releaseDate,
+            cd.country,
+            cd.packagingType,
+            cd.matrixRunout,
+            cd.ifpiCode,
+            cd.discCount
+        ) {
+            buildList {
+                if (cd.barcode.isNotBlank()) add("Barcode" to cd.barcode)
+                if (!cd.label.isNullOrBlank()) add("Label" to cd.label)
+                if (!cd.catalogNumber.isNullOrBlank()) add("Catalog #" to cd.catalogNumber)
+                if (!cd.releaseDate.isNullOrBlank()) add("Release Date" to cd.releaseDate)
+                if (!cd.country.isNullOrBlank()) add("Country" to cd.country)
+                if (cd.packagingType.isNotBlank()) add("Packaging" to cd.packagingType)
+                if (cd.matrixRunout.isNotBlank()) add("Matrix / Runout" to cd.matrixRunout)
+                if (cd.ifpiCode.isNotBlank()) add("IFPI SID" to cd.ifpiCode)
+                add("Discs" to cd.discCount.toString())
+            }
+        }
         val dateFormatter = remember {
             DateTimeFormatter.ofPattern("MMM d, yyyy").withZone(ZoneId.systemDefault())
         }
@@ -290,6 +329,7 @@ fun CdDetailScreen(
         val lastPlayedText = remember(cd.lastPlayedEpochMs) {
             cd.lastPlayedEpochMs?.let { dateFormatter.format(Instant.ofEpochMilli(it)) }
         }
+        val trackCardColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
 
         Box(
             modifier = Modifier
@@ -297,38 +337,42 @@ fun CdDetailScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
-            Column(
+            // LazyColumn ensures long multi-disc tracklists compose only visible track rows.
+            LazyColumn(
                 modifier = Modifier
                     .widthIn(max = 840.dp)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .fillMaxHeight(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp)
             ) {
             // --- Status & Wishlist Banners ---
 
             if (!statusBanner.isNullOrBlank()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer
-                    )
-                ) {
-                    Row(
+                item(key = "status_banner", contentType = "banner") {
+                    Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = statusBanner.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.weight(1f)
+                            .padding(bottom = 16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
                         )
-                        TextButton(onClick = viewModel::clearStatusBanner) {
-                            Text("OK")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = statusBanner.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = viewModel::clearStatusBanner) {
+                                Text("OK")
+                            }
                         }
                     }
                 }
@@ -336,112 +380,129 @@ fun CdDetailScreen(
 
             // Wishlist Banner
             if (cd.isWishlist) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer
-                    )
-                ) {
-                    Row(
+                item(key = "wishlist_banner", contentType = "banner") {
+                    Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(bottom = 16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        )
                     ) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.BookmarkAdded,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "On Your Wishlist",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                        }
-                        Button(onClick = { showMoveWishlistDialog = true }) {
-                            Text("Bought It!")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.BookmarkAdded,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "On Your Wishlist",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            Button(onClick = { showMoveWishlistDialog = true }) {
+                                Text("Bought It!")
+                            }
                         }
                     }
                 }
             }
 
             // --- Hero Cover & Header ---
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                // Prefer the cropped/local cover file for zoom preview, falling back to a validated HTTPS URL.
-                val coverPreviewModel: Any? = remember(localCover, cd.coverArtUrl) {
-                    localCover?.takeIf { it.exists() } ?: UrlSafety.sanitizeHttpsUrl(cd.coverArtUrl)
-                }
-                AlbumCoverImage(
-                    coverArtUrl = cd.coverArtUrl,
-                    localCoverFile = localCover,
-                    contentDescription = cd.title,
+            item(key = "hero_header", contentType = "hero") {
+                Row(
                     modifier = Modifier
-                        .size(132.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(
-                            enabled = coverPreviewModel != null,
-                            onClickLabel = "Zoom album cover"
-                        ) {
-                            coverPreviewModel?.let { previewImage = it to "${cd.title} — ${cd.artist}" }
-                        },
-                    cornerRadius = 14.dp
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = cd.title,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    // Avoid synchronous File.exists() on the Main thread: hand localCover to Coil
+                    // first and pass the validated HTTPS URL as a fallback if local decoding fails.
+                    val primaryPreviewModel: Any? = localCover ?: safeRemoteCover
+                    val fallbackPreviewModel: Any? = if (localCover != null) safeRemoteCover else null
+                    AlbumCoverImage(
+                        coverArtUrl = cd.coverArtUrl,
+                        localCoverFile = localCover,
+                        contentDescription = cd.title,
+                        modifier = Modifier
+                            .size(132.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(
+                                enabled = primaryPreviewModel != null,
+                                onClickLabel = "Zoom album cover"
+                            ) {
+                                primaryPreviewModel?.let { primary ->
+                                    previewImage = ImagePreviewRequest(
+                                        primaryModel = primary,
+                                        fallbackModel = fallbackPreviewModel,
+                                        caption = "${cd.title} — ${cd.artist}"
+                                    )
+                                }
+                            },
+                        cornerRadius = 14.dp
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = cd.artist,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val summaryLine = buildList {
-                        cd.releaseYear?.let { add(it.toString()) }
-                        if (cd.format.isNotBlank()) add(cd.format)
-                        cd.country?.let { add(it) }
-                    }.joinToString(" • ")
-                    if (summaryLine.isNotEmpty()) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = summaryLine,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = cd.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold
                         )
-                    }
-                    if (!cd.genre.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = cd.genre,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.secondary
+                            text = cd.artist,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val summaryLine = buildList {
+                            cd.releaseYear?.let { add(it.toString()) }
+                            if (cd.format.isNotBlank()) add(cd.format)
+                            cd.country?.let { add(it) }
+                        }.joinToString(" • ")
+                        if (summaryLine.isNotEmpty()) {
+                            Text(
+                                text = summaryLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!cd.genre.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = cd.genre,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
                     }
                 }
             }
 
             // --- My Copy Card (Inline Copy, Value, Play History & Loan Editing) ---
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                )
-            ) {
+            item(key = "my_copy", contentType = "my_copy") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    )
+                ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -935,99 +996,94 @@ fun CdDetailScreen(
                         )
                     }
                 }
+                }
             }
 
             // --- External Links Card ---
-            val links = remember(cd.id, cd.title, cd.artist, cd.musicBrainzReleaseId, cd.discogsReleaseId, cd.barcode) {
-                ExternalLinks.buildLinksForCd(cd)
-            }
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Explore Online",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+            item(key = "explore_online", contentType = "links") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        links.forEach { link ->
-                            AssistChip(
-                                onClick = {
-                                    // Re-validate HTTPS scheme before handing any URL to an external browser intent.
-                                    val safeUrl = UrlSafety.sanitizeHttpsUrl(link.url) ?: return@AssistChip
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
-                                    } catch (_: ActivityNotFoundException) {
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "Explore Online",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            links.forEach { link ->
+                                AssistChip(
+                                    onClick = {
+                                        // Re-validate HTTPS scheme before handing any URL to an external browser intent.
+                                        val safeUrl = UrlSafety.sanitizeHttpsUrl(link.url) ?: return@AssistChip
+                                        try {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+                                        } catch (_: ActivityNotFoundException) {
+                                        }
+                                    },
+                                    label = { Text(link.label) },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
                                     }
-                                },
-                                label = { Text(link.label) },
-                                trailingIcon = {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
             }
 
             // --- Pressing Details Card ---
-            val detailsRows = buildList {
-                if (cd.barcode.isNotBlank()) add("Barcode" to cd.barcode)
-                if (!cd.label.isNullOrBlank()) add("Label" to cd.label)
-                if (!cd.catalogNumber.isNullOrBlank()) add("Catalog #" to cd.catalogNumber)
-                if (!cd.releaseDate.isNullOrBlank()) add("Release Date" to cd.releaseDate)
-                if (!cd.country.isNullOrBlank()) add("Country" to cd.country)
-                if (cd.packagingType.isNotBlank()) add("Packaging" to cd.packagingType)
-                if (cd.matrixRunout.isNotBlank()) add("Matrix / Runout" to cd.matrixRunout)
-                if (cd.ifpiCode.isNotBlank()) add("IFPI SID" to cd.ifpiCode)
-                add("Discs" to cd.discCount.toString())
-            }
             if (detailsRows.isNotEmpty()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "Pressing Details",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                item(key = "pressing_details", contentType = "details") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        detailsRows.forEach { (label, value) ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = value,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium
-                                )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Pressing Details",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            detailsRows.forEach { (label, value) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = value,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }
@@ -1036,102 +1092,111 @@ fun CdDetailScreen(
 
             // --- Photos & Artwork Gallery ---
             if (sortedPhotos.isNotEmpty() || !cd.musicBrainzReleaseId.isNullOrBlank()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Photos & Artwork (${sortedPhotos.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (!cd.musicBrainzReleaseId.isNullOrBlank()) {
-                                    if (isFetchingExtraArt) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier
-                                                .padding(horizontal = 8.dp)
-                                                .size(16.dp),
-                                            strokeWidth = 2.dp
-                                        )
-                                    } else {
-                                        TextButton(onClick = viewModel::fetchExtraCoverArt) {
-                                            Icon(Icons.Filled.Collections, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Back/Disc Art")
-                                        }
-                                    }
-                                }
-                                TextButton(onClick = { onEditCd(cd.id) }) {
-                                    Text("Manage")
-                                }
-                            }
-                        }
-                        if (sortedPhotos.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                items(sortedPhotos, key = { it.id }) { photo ->
-                                    val file = remember(photo.fileName) {
-                                        mediaStore.resolveDisplayFile(MediaCategory.PHOTO, photo.fileName)
-                                    }
-                                    Column(
-                                        modifier = Modifier
-                                            .width(120.dp)
-                                            .clickable { previewImage = file to photo.caption }
-                                    ) {
-                                        AsyncImage(
-                                            model = file,
-                                            contentDescription = photo.caption.ifBlank { "CD photo" },
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(120.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                        )
-                                        if (photo.caption.isNotBlank()) {
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(
-                                                text = photo.caption,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                item(key = "photos_gallery", contentType = "photos") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Photos & Artwork (${sortedPhotos.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!cd.musicBrainzReleaseId.isNullOrBlank()) {
+                                        if (isFetchingExtraArt) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier
+                                                    .padding(horizontal = 8.dp)
+                                                    .size(16.dp),
+                                                strokeWidth = 2.dp
                                             )
+                                        } else {
+                                            TextButton(onClick = viewModel::fetchExtraCoverArt) {
+                                                Icon(Icons.Filled.Collections, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Back/Disc Art")
+                                            }
                                         }
+                                    }
+                                    TextButton(onClick = { onEditCd(cd.id) }) {
+                                        Text("Manage")
                                     }
                                 }
                             }
-                        } else {
-                            Text(
-                                text = "Tap 'Back/Disc Art' to fetch back cover, disc face, or booklet scans from Cover Art Archive.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (sortedPhotos.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items(sortedPhotos, key = { it.id }) { photo ->
+                                        val file = remember(photo.fileName) {
+                                            mediaStore.resolveDisplayFile(MediaCategory.PHOTO, photo.fileName)
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .width(120.dp)
+                                                .clickable {
+                                                    previewImage = ImagePreviewRequest(
+                                                        primaryModel = file,
+                                                        caption = photo.caption
+                                                    )
+                                                }
+                                        ) {
+                                            AsyncImage(
+                                                model = file,
+                                                contentDescription = photo.caption.ifBlank { "CD photo" },
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(120.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                            )
+                                            if (photo.caption.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = photo.caption,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "Tap 'Back/Disc Art' to fetch back cover, disc face, or booklet scans from Cover Art Archive.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // --- Tracklist Card ---
+            // --- Tracklist Card (Lazily Composed Rows) ---
             if (sortedTracks.isNotEmpty()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                item(key = "tracklist_header", contentType = "tracklist_header") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                        color = trackCardColor
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1148,19 +1213,59 @@ fun CdDetailScreen(
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+                }
 
-                        tracksByDisc.forEach { (discNum, discTracks) ->
-                            if (tracksByDisc.size > 1) {
+                tracksByDisc.forEachIndexed { discIdx, (discNum, discTracks) ->
+                    val isLastDisc = discIdx == tracksByDisc.lastIndex
+                    if (tracksByDisc.size > 1) {
+                        item(key = "disc_header_$discNum", contentType = "disc_header") {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = trackCardColor
+                            ) {
                                 Text(
                                     text = "Disc $discNum",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
+                                    modifier = Modifier.padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 6.dp,
+                                        bottom = 4.dp
+                                    )
                                 )
                             }
-                            discTracks.forEachIndexed { idx, track ->
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = discTracks,
+                        key = { idx, track -> "track_${track.id}_${track.discNumber}_${track.trackNumber}_$idx" },
+                        contentType = { _, _ -> "track_row" }
+                    ) { idx, track ->
+                        val isLastInDisc = idx == discTracks.lastIndex
+                        val isLastOverall = isLastDisc && isLastInDisc
+                        val formattedDuration = remember(track.durationMs) {
+                            BarcodeUtils.formatDuration(track.durationMs)
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = if (isLastOverall) {
+                                RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                            } else {
+                                RectangleShape
+                            },
+                            color = trackCardColor
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = if (isLastOverall) 16.dp else 0.dp
+                                )
+                            ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1178,17 +1283,16 @@ fun CdDetailScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    val len = BarcodeUtils.formatDuration(track.durationMs)
-                                    if (len != "—") {
+                                    if (formattedDuration != "—") {
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = len,
+                                            text = formattedDuration,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.outline
                                         )
                                     }
                                 }
-                                if (idx < discTracks.lastIndex) {
+                                if (!isLastInDisc) {
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                                 }
                             }
@@ -1196,9 +1300,7 @@ fun CdDetailScreen(
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(24.dp))
-        }
+            }
         }
     }
 
@@ -1421,14 +1523,22 @@ fun CdDetailScreen(
         )
     }
 
-    previewImage?.let { (model, caption) ->
+    previewImage?.let { request ->
         FullScreenImageDialog(
-            imageModel = model,
-            caption = caption,
+            imageModel = request.primaryModel,
+            fallbackModel = request.fallbackModel,
+            caption = request.caption,
             onDismiss = { previewImage = null }
         )
     }
 }
+
+/** Primary and optional fallback image models for [FullScreenImageDialog] without Main-thread file checks. */
+private data class ImagePreviewRequest(
+    val primaryModel: Any,
+    val fallbackModel: Any? = null,
+    val caption: String
+)
 
 // --- Share Formatting Helper ---
 

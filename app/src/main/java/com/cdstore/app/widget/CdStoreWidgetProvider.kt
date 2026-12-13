@@ -22,11 +22,10 @@ import com.cdstore.app.CdStoreApplication
 import com.cdstore.app.MainActivity
 import com.cdstore.app.R
 import com.cdstore.app.data.media.MediaCategory
-import com.cdstore.app.ui.stats.CollectionStatsEngine
-import com.cdstore.app.ui.stats.RandomPickMode
 import com.cdstore.app.util.PriceUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
@@ -53,7 +52,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
     ) {
         // Extend the BroadcastReceiver lifecycle while DB queries and bitmap decode run on IO.
         val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
+        widgetScope.launch {
             try {
                 updateWidgets(
                     context = context.applicationContext,
@@ -83,7 +82,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             ACTION_SPIN_WIDGET -> {
                 val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
+                widgetScope.launch {
                     try {
                         updateWidgets(appCtx, manager, ids, forceNewPick = true)
                     } finally {
@@ -95,7 +94,7 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
                 val cdId = intent.getLongExtra(EXTRA_CD_ID, -1L)
                 if (cdId <= 0L) return
                 val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
+                widgetScope.launch {
                     try {
                         val app = appCtx as? CdStoreApplication
                         app?.repository?.recordPlay(cdId)
@@ -110,8 +109,9 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
     }
 
     /**
-     * Queries the owned collection, resolves the featured CD, decodes its rounded cover thumbnail,
-     * wires click [PendingIntent]s, and pushes updated [RemoteViews] to every active widget ID.
+     * Queries owned-library aggregate stats and a single featured CD in SQL (avoiding loading the
+     * full collection into RAM), decodes its rounded cover thumbnail, wires click [PendingIntent]s,
+     * and pushes updated [RemoteViews] to every active widget ID.
      *
      * @param forceNewPick When `true` (Spin button), picks a fresh random CD excluding the previous one.
      * @param preferredCdId Optional CD ID to keep displayed (e.g., after logging a play).
@@ -124,16 +124,14 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         preferredCdId: Long? = null
     ) {
         val app = context.applicationContext as? CdStoreApplication ?: return
-        val allCds = app.database.cdDao().getAllCdsOnly()
-        val owned = allCds.filter { !it.isWishlist }
-        val totalDiscs = owned.sumOf { it.discCount.coerceAtLeast(1) }
+        val dao = app.database.cdDao()
+        val stats = dao.getWidgetStats()
         // Prefer estimated collection value when available; otherwise fall back to purchase price sum.
-        val totalValue = owned.mapNotNull { it.estimatedValue }.takeIf { it.isNotEmpty() }?.sum()
-            ?: owned.mapNotNull { it.purchasePrice }.takeIf { it.isNotEmpty() }?.sum()
+        val totalValue = stats.totalEstimatedValue ?: stats.totalPurchasePrice
         val currency = app.appPreferences.appearanceSettings.value.currency
 
         val summaryText = buildString {
-            append("${owned.size} CDs • $totalDiscs discs")
+            append("${stats.ownedCount} CDs • ${stats.totalDiscs} discs")
             if (totalValue != null) {
                 append(" • ${PriceUtils.formatCurrency(totalValue, currency)}")
             }
@@ -142,16 +140,19 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
         val widgetPrefs = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
         val lastPickedId = widgetPrefs.getLong(KEY_LAST_PICKED_ID, -1L).takeIf { it > 0L }
 
-        // Selection priority: explicit preferredCdId -> last persisted pick (unless spinning) -> random pick.
-        val picked = when {
-            preferredCdId != null -> owned.firstOrNull { it.id == preferredCdId }
-            !forceNewPick && lastPickedId != null -> owned.firstOrNull { it.id == lastPickedId }
-            else -> null
-        } ?: CollectionStatsEngine.pickRandomCdEntity(
-            allCds = owned,
-            mode = RandomPickMode.ANY,
-            excludeCdId = if (forceNewPick) lastPickedId else null
-        )
+        // Selection priority: explicit preferredCdId -> last persisted pick (unless spinning) -> SQL random pick.
+        val picked = if (stats.ownedCount == 0) {
+            null
+        } else {
+            val existing = when {
+                preferredCdId != null -> dao.getOwnedCdById(preferredCdId)
+                !forceNewPick && lastPickedId != null -> dao.getOwnedCdById(lastPickedId)
+                else -> null
+            }
+            existing
+                ?: (if (forceNewPick && lastPickedId != null) dao.getRandomOwnedCdExcluding(lastPickedId) else null)
+                ?: dao.getAnyRandomOwnedCd()
+        }
 
         if (picked != null) {
             widgetPrefs.edit().putLong(KEY_LAST_PICKED_ID, picked.id).apply()
@@ -268,8 +269,14 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
             while (bounds.outWidth / sample > 220 || bounds.outHeight / sample > 220) {
                 sample *= 2
             }
-            val raw = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-                ?: return null
+            val raw = BitmapFactory.decodeFile(
+                path,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    // Source JPEG has no alpha; RGB_565 halves temporary decode memory before masking.
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+            ) ?: return null
             val size = minOf(raw.width, raw.height).coerceAtLeast(1)
             val rounded = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(rounded)
@@ -292,6 +299,9 @@ class CdStoreWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        // Shared supervised IO scope avoids allocating a new CoroutineScope on every broadcast.
+        private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         const val ACTION_SPIN_WIDGET = "com.cdstore.app.ACTION_SPIN_WIDGET"
         const val ACTION_LOG_PLAY = "com.cdstore.app.ACTION_WIDGET_LOG_PLAY"
         private const val EXTRA_CD_ID = "extra_widget_cd_id"

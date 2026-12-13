@@ -324,10 +324,16 @@ object CollectionBackupManager {
     /**
      * Exports [items] as an RFC 4180 CSV string using CRLF line endings and spreadsheet formula
      * escaping. Tracklists are flattened into a single pipe-delimited column (`"1.1 Title (mm:ss)"`).
+     *
+     * Appends escaped cells directly into a pre-sized [StringBuilder] to avoid per-row intermediate
+     * `List` and `joinToString` allocations on large libraries.
      */
     fun exportToCsv(items: List<CdWithTracks>): String {
-        val sb = StringBuilder()
-        sb.append(CSV_HEADERS.joinToString(",") { escapeCsvField(it) })
+        val sb = StringBuilder(((items.size + 1) * 320).coerceAtLeast(512))
+        CSV_HEADERS.forEachIndexed { idx, header ->
+            if (idx > 0) sb.append(',')
+            appendEscapedCsvField(sb, header)
+        }
         sb.append("\r\n")
 
         for (item in items) {
@@ -335,45 +341,42 @@ object CollectionBackupManager {
             val serializedTracks = serializeTracksForCsv(item.sortedTracks)
             val addedIso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(cd.addedAtEpochMs))
 
-            val row = listOf(
-                cd.title,
-                cd.artist,
-                cd.barcode,
-                cd.releaseYear?.toString().orEmpty(),
-                cd.releaseDate.orEmpty(),
-                cd.label.orEmpty(),
-                cd.catalogNumber.orEmpty(),
-                cd.country.orEmpty(),
-                cd.format,
-                cd.discCount.toString(),
-                cd.genre.orEmpty(),
-                cd.condition.name,
-                cd.sleeveCondition.name,
-                cd.packagingType,
-                cd.matrixRunout,
-                cd.ifpiCode,
-                if (cd.isRipped) "true" else "false",
-                cd.ripFormat,
-                cd.rippedDate.orEmpty(),
-                PriceUtils.formatForInput(cd.purchasePrice),
-                cd.purchaseDate.orEmpty(),
-                cd.purchaseStore,
-                PriceUtils.formatForInput(cd.estimatedValue),
-                cd.rating.toString(),
-                cd.location,
-                cd.tags,
-                if (cd.isWishlist) "true" else "false",
-                cd.loanedTo,
-                cd.loanedDate.orEmpty(),
-                cd.playCount.toString(),
-                cd.notes,
-                cd.musicBrainzReleaseId.orEmpty(),
-                cd.discogsReleaseId?.toString().orEmpty(),
-                cd.coverArtUrl.orEmpty(),
-                serializedTracks,
-                addedIso
-            )
-            sb.append(row.joinToString(",") { escapeCsvField(it) })
+            appendEscapedCsvField(sb, cd.title)
+            sb.append(','); appendEscapedCsvField(sb, cd.artist)
+            sb.append(','); appendEscapedCsvField(sb, cd.barcode)
+            sb.append(','); appendEscapedCsvField(sb, cd.releaseYear?.toString().orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.releaseDate.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.label.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.catalogNumber.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.country.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.format)
+            sb.append(','); appendEscapedCsvField(sb, cd.discCount.toString())
+            sb.append(','); appendEscapedCsvField(sb, cd.genre.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.condition.name)
+            sb.append(','); appendEscapedCsvField(sb, cd.sleeveCondition.name)
+            sb.append(','); appendEscapedCsvField(sb, cd.packagingType)
+            sb.append(','); appendEscapedCsvField(sb, cd.matrixRunout)
+            sb.append(','); appendEscapedCsvField(sb, cd.ifpiCode)
+            sb.append(','); appendEscapedCsvField(sb, if (cd.isRipped) "true" else "false")
+            sb.append(','); appendEscapedCsvField(sb, cd.ripFormat)
+            sb.append(','); appendEscapedCsvField(sb, cd.rippedDate.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, PriceUtils.formatForInput(cd.purchasePrice))
+            sb.append(','); appendEscapedCsvField(sb, cd.purchaseDate.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.purchaseStore)
+            sb.append(','); appendEscapedCsvField(sb, PriceUtils.formatForInput(cd.estimatedValue))
+            sb.append(','); appendEscapedCsvField(sb, cd.rating.toString())
+            sb.append(','); appendEscapedCsvField(sb, cd.location)
+            sb.append(','); appendEscapedCsvField(sb, cd.tags)
+            sb.append(','); appendEscapedCsvField(sb, if (cd.isWishlist) "true" else "false")
+            sb.append(','); appendEscapedCsvField(sb, cd.loanedTo)
+            sb.append(','); appendEscapedCsvField(sb, cd.loanedDate.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.playCount.toString())
+            sb.append(','); appendEscapedCsvField(sb, cd.notes)
+            sb.append(','); appendEscapedCsvField(sb, cd.musicBrainzReleaseId.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.discogsReleaseId?.toString().orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, cd.coverArtUrl.orEmpty())
+            sb.append(','); appendEscapedCsvField(sb, serializedTracks)
+            sb.append(','); appendEscapedCsvField(sb, addedIso)
             sb.append("\r\n")
         }
         return sb.toString()
@@ -382,10 +385,11 @@ object CollectionBackupManager {
     /**
      * Parses a CDStore CSV or third-party collection CSV (such as a Discogs collection export).
      *
-     * Columns are matched case-insensitively across common header aliases (e.g., `Catalog#` /
-     * `catno`, `CollectionFolder`, `Collection Media Condition`, `release_id`, `Date Added`).
-     * Discogs placeholder values like `"Uncategorized"`, `"All"`, and `"none"` are normalized to
-     * empty/null so they don't pollute shelves or catalog numbers.
+     * Columns are matched case-insensitively once upfront across common header aliases (e.g.,
+     * `Catalog#` / `catno`, `CollectionFolder`, `Collection Media Condition`, `release_id`,
+     * `Date Added`) so per-row field extraction uses direct integer indexing. Discogs placeholder
+     * values like `"Uncategorized"`, `"All"`, and `"none"` are normalized to empty/null so they
+     * don't pollute shelves or catalog numbers.
      */
     fun parseCsv(content: String): ParsedBackupResult {
         val cleaned = content.removePrefix("\uFEFF")
@@ -396,91 +400,129 @@ object CollectionBackupManager {
             .mapIndexed { idx, col -> col.trim().lowercase() to idx }
             .toMap()
 
-        // Returns the first matching alias column value, unescaping any formula-protection prefix.
-        fun List<String>.col(vararg names: String): String {
-            for (name in names) {
-                val idx = headerIndex[name.lowercase()]
-                if (idx != null && idx < size) {
-                    return unescapeCsvField(this[idx].trim())
-                }
+        // Resolve all alias column indices once before scanning rows to avoid ~50 map probes per row.
+        fun findCol(vararg aliases: String): Int {
+            for (alias in aliases) {
+                val idx = headerIndex[alias]
+                if (idx != null) return idx
             }
-            return ""
+            return -1
         }
 
-        val items = mutableListOf<CdWithTracks>()
+        val titleIdx = findCol("title", "album", "album title")
+        val artistIdx = findCol("artist", "band", "performer")
+        val barcodeIdx = findCol("barcode", "upc", "ean")
+        val releaseDateIdx = findCol("release date", "date")
+        val yearIdx = findCol("year", "release year", "released")
+        val discsIdx = findCol("discs", "disc count")
+        val ratingIdx = findCol("rating")
+        val addedAtIdx = findCol("added at", "added", "date added")
+        val tracksIdx = findCol("tracks", "tracklist")
+        val locationIdx = findCol("location", "shelf", "storage location", "collectionfolder", "collection folder")
+        val catNoIdx = findCol("catalog number", "catno", "catalog", "catalog#")
+        val mbidIdx = findCol("musicbrainz id", "mbid")
+        val discogsIdIdx = findCol("discogs id", "release_id", "release id")
+        val labelIdx = findCol("label")
+        val countryIdx = findCol("country")
+        val formatIdx = findCol("format")
+        val genreIdx = findCol("genre", "genres")
+        val coverUrlIdx = findCol("cover art url", "cover", "cover url")
+        val conditionIdx = findCol("condition", "media condition", "collection media condition")
+        val sleeveConditionIdx = findCol("sleeve condition", "case condition", "booklet condition", "collection sleeve condition")
+        val packagingIdx = findCol("packaging", "packaging type", "case type")
+        val matrixIdx = findCol("matrix runout", "matrix", "runout")
+        val ifpiIdx = findCol("ifpi code", "ifpi", "sid code")
+        val rippedIdx = findCol("ripped", "is ripped")
+        val ripFormatIdx = findCol("rip format", "digital format")
+        val rippedDateIdx = findCol("ripped date", "rip date")
+        val priceIdx = findCol("price paid", "price", "paid", "cost")
+        val purchaseDateIdx = findCol("purchase date", "bought date")
+        val storeIdx = findCol("store", "where bought", "purchase store")
+        val estValueIdx = findCol("estimated value", "value", "market value")
+        val notesIdx = findCol("notes", "comment", "collection notes")
+        val tagsIdx = findCol("tags")
+        val wishlistIdx = findCol("wishlist")
+        val loanedToIdx = findCol("loaned to")
+        val loanedDateIdx = findCol("loaned date")
+        val playCountIdx = findCol("play count", "plays")
+
+        fun List<String>.at(idx: Int): String =
+            if (idx in indices) unescapeCsvField(this[idx].trim()) else ""
+
+        val importTimestamp = System.currentTimeMillis()
+        val items = ArrayList<CdWithTracks>((rows.size - 1).coerceAtLeast(0))
         var failed = 0
         for (rowIndex in 1 until rows.size) {
             val row = rows[rowIndex]
             if (row.all { it.isBlank() }) continue
 
-            val title = row.col("title", "album", "album title")
-            val artist = row.col("artist", "band", "performer")
+            val title = row.at(titleIdx)
+            val artist = row.at(artistIdx)
             if (title.isBlank() && artist.isBlank()) {
                 failed++
                 continue
             }
 
-            val barcode = BarcodeUtils.sanitize(row.col("barcode", "upc", "ean"))
-            val rawReleaseDate = row.col("release date", "date").ifBlank { null }
-            val rawYear = row.col("year", "release year", "released")
+            val barcode = BarcodeUtils.sanitize(row.at(barcodeIdx))
+            val rawReleaseDate = row.at(releaseDateIdx).ifBlank { null }
+            val rawYear = row.at(yearIdx)
                 .toIntOrNull()
                 ?.takeIf { it in 1900..2100 }
             val releaseYear = rawYear ?: BarcodeUtils.extractYear(rawReleaseDate)
-            val discCount = row.col("discs", "disc count").toIntOrNull()?.coerceAtLeast(1) ?: 1
-            val rating = row.col("rating").toIntOrNull()?.coerceIn(0, 5) ?: 0
-            val addedAt = parseIsoTimestampOrMillis(row.col("added at", "added", "date added"))
-                ?: System.currentTimeMillis()
-            val tracks = parseTracksFromCsv(row.col("tracks", "tracklist"))
+            val discCount = row.at(discsIdx).toIntOrNull()?.coerceAtLeast(1) ?: 1
+            val rating = row.at(ratingIdx).toIntOrNull()?.coerceIn(0, 5) ?: 0
+            val addedAt = parseIsoTimestampOrMillis(row.at(addedAtIdx)) ?: importTimestamp
+            val tracks = parseTracksFromCsv(row.at(tracksIdx))
             // Discogs exports default folders as "Uncategorized" or "All"; map those to no shelf.
-            val rawLocation = row.col("location", "shelf", "storage location", "collectionfolder", "collection folder")
+            val rawLocation = row.at(locationIdx)
                 .takeUnless {
                     it.equals("Uncategorized", ignoreCase = true) ||
                         it.equals("All", ignoreCase = true)
                 }.orEmpty()
             // Discogs uses literal "none" when a release has no catalog number.
-            val rawCatNo = row.col("catalog number", "catno", "catalog", "catalog#")
+            val rawCatNo = row.at(catNoIdx)
                 .takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
+            val rippedRaw = row.at(rippedIdx)
+            val wishlistRaw = row.at(wishlistIdx)
 
             val entity = CdEntity(
                 barcode = barcode,
                 normalizedBarcode = BarcodeUtils.normalizeForComparison(barcode),
-                musicBrainzReleaseId = row.col("musicbrainz id", "mbid").ifBlank { null },
-                discogsReleaseId = row.col("discogs id", "release_id", "release id").toLongOrNull()?.takeIf { it > 0L },
+                musicBrainzReleaseId = row.at(mbidIdx).ifBlank { null },
+                discogsReleaseId = row.at(discogsIdIdx).toLongOrNull()?.takeIf { it > 0L },
                 title = title.ifBlank { "Untitled Album" },
                 artist = artist.ifBlank { "Unknown Artist" },
                 releaseYear = releaseYear,
                 releaseDate = rawReleaseDate,
-                label = row.col("label").ifBlank { null },
+                label = row.at(labelIdx).ifBlank { null },
                 catalogNumber = rawCatNo,
-                country = row.col("country").ifBlank { null },
-                format = row.col("format").ifBlank { "CD" },
+                country = row.at(countryIdx).ifBlank { null },
+                format = row.at(formatIdx).ifBlank { "CD" },
                 discCount = discCount,
-                genre = row.col("genre", "genres").ifBlank { null },
-                coverArtUrl = UrlSafety.sanitizeHttpsUrl(row.col("cover art url", "cover", "cover url")),
-                condition = CdCondition.fromString(row.col("condition", "media condition", "collection media condition")),
-                sleeveCondition = CdCondition.fromString(
-                    row.col("sleeve condition", "case condition", "booklet condition", "collection sleeve condition")
-                ),
-                packagingType = row.col("packaging", "packaging type", "case type"),
-                matrixRunout = row.col("matrix runout", "matrix", "runout"),
-                ifpiCode = row.col("ifpi code", "ifpi", "sid code"),
-                isRipped = row.col("ripped", "is ripped").equals("true", ignoreCase = true) || row.col("ripped", "is ripped") == "1",
-                ripFormat = row.col("rip format", "digital format"),
-                rippedDate = row.col("ripped date", "rip date").ifBlank { null },
-                purchasePrice = PriceUtils.parsePrice(row.col("price paid", "price", "paid", "cost")),
-                purchaseDate = row.col("purchase date", "bought date").ifBlank { null },
-                purchaseStore = row.col("store", "where bought", "purchase store"),
-                estimatedValue = PriceUtils.parsePrice(row.col("estimated value", "value", "market value")),
+                genre = row.at(genreIdx).ifBlank { null },
+                coverArtUrl = UrlSafety.sanitizeHttpsUrl(row.at(coverUrlIdx)),
+                condition = CdCondition.fromString(row.at(conditionIdx)),
+                sleeveCondition = CdCondition.fromString(row.at(sleeveConditionIdx)),
+                packagingType = row.at(packagingIdx),
+                matrixRunout = row.at(matrixIdx),
+                ifpiCode = row.at(ifpiIdx),
+                isRipped = rippedRaw.equals("true", ignoreCase = true) || rippedRaw == "1",
+                ripFormat = row.at(ripFormatIdx),
+                rippedDate = row.at(rippedDateIdx).ifBlank { null },
+                purchasePrice = PriceUtils.parsePrice(row.at(priceIdx)),
+                purchaseDate = row.at(purchaseDateIdx).ifBlank { null },
+                purchaseStore = row.at(storeIdx),
+                estimatedValue = PriceUtils.parsePrice(row.at(estValueIdx)),
                 rating = rating,
                 location = rawLocation,
-                notes = row.col("notes", "comment", "collection notes"),
-                tags = row.col("tags"),
-                isWishlist = row.col("wishlist").equals("true", ignoreCase = true) || row.col("wishlist") == "1",
-                loanedTo = row.col("loaned to"),
-                loanedDate = row.col("loaned date").ifBlank { null },
-                playCount = row.col("play count", "plays").toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                notes = row.at(notesIdx),
+                tags = row.at(tagsIdx),
+                isWishlist = wishlistRaw.equals("true", ignoreCase = true) || wishlistRaw == "1",
+                loanedTo = row.at(loanedToIdx),
+                loanedDate = row.at(loanedDateIdx).ifBlank { null },
+                playCount = row.at(playCountIdx).toIntOrNull()?.coerceAtLeast(0) ?: 0,
                 addedAtEpochMs = addedAt,
-                updatedAtEpochMs = System.currentTimeMillis()
+                updatedAtEpochMs = importTimestamp
             )
             items.add(CdWithTracks(entity, tracks))
         }
@@ -554,18 +596,39 @@ object CollectionBackupManager {
         return value
     }
 
+    /** Appends an RFC 4180 + formula-escaped CSV cell directly into [sb] without intermediate copies. */
+    private fun appendEscapedCsvField(sb: StringBuilder, value: String) {
+        val prefixFormula = isCsvFormulaRisk(value)
+        var needsQuoting = false
+        for (i in 0 until value.length) {
+            val ch = value[i]
+            if (ch == ',' || ch == '"' || ch == '\n' || ch == '\r') {
+                needsQuoting = true
+                break
+            }
+        }
+        if (!needsQuoting) {
+            if (prefixFormula) sb.append('\'')
+            sb.append(value)
+            return
+        }
+        sb.append('"')
+        if (prefixFormula) sb.append('\'')
+        for (i in 0 until value.length) {
+            val ch = value[i]
+            if (ch == '"') sb.append("\"\"") else sb.append(ch)
+        }
+        sb.append('"')
+    }
+
     /**
      * Escapes a CSV cell per RFC 4180 and prepends a leading `'` if [isCsvFormulaRisk] is true
      * so spreadsheet apps (Excel, Sheets, Calc) treat the cell as plain text rather than a formula.
      */
     internal fun escapeCsvField(value: String): String {
-        val neutralized = if (isCsvFormulaRisk(value)) "'$value" else value
-        val needsQuoting = neutralized.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
-        return if (needsQuoting) {
-            "\"${neutralized.replace("\"", "\"\"")}\""
-        } else {
-            neutralized
-        }
+        val sb = StringBuilder(value.length + 4)
+        appendEscapedCsvField(sb, value)
+        return sb.toString()
     }
 
     /**

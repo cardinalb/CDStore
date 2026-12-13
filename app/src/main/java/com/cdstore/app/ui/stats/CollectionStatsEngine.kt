@@ -80,6 +80,10 @@ enum class RandomPickMode(val label: String) {
  */
 object CollectionStatsEngine {
 
+    /** Thread-safe immutable formatter shared across monthly play-history enrichments. */
+    private val MONTH_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MMM yy", Locale.US)
+
     // Pairs the first-seen display casing with a mutable count so case-insensitive buckets keep clean labels.
     private class LabelCounter(val displayLabel: String, var count: Int = 0)
 
@@ -269,7 +273,6 @@ object CollectionStatsEngine {
         if (history.isEmpty()) return stats
         val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
         val currentMonth = YearMonth.from(today)
-        val monthFormatter = DateTimeFormatter.ofPattern("MMM yy", Locale.US)
 
         val countsByMonth = HashMap<YearMonth, Int>()
         val activeDays = HashSet<LocalDate>()
@@ -295,7 +298,7 @@ object CollectionStatsEngine {
         // Fixed 6-month window from oldest to current month, zero-filling quiet months.
         val monthlyBars = (5 downTo 0).map { monthsAgo ->
             val ym = currentMonth.minusMonths(monthsAgo.toLong())
-            StatBar(ym.format(monthFormatter), countsByMonth[ym] ?: 0)
+            StatBar(ym.format(MONTH_FORMATTER), countsByMonth[ym] ?: 0)
         }
 
         return stats.copy(

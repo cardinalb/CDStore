@@ -20,6 +20,14 @@ data class MergedCdUpdate(
     val updatePhotos: Boolean
 )
 
+/** Compact SQL aggregate row used by [com.cdstore.app.widget.CdStoreWidgetProvider] to avoid loading all CDs. */
+data class WidgetStatsRow(
+    val ownedCount: Int,
+    val totalDiscs: Int,
+    val totalEstimatedValue: Double?,
+    val totalPurchasePrice: Double?
+)
+
 /**
  * Room Data Access Object for all tables in [CdDatabase] (`cds`, `tracks`, `tracks_fts`,
  * `cd_photos`, `play_history`, `portfolio_snapshots`, and `pending_scans`).
@@ -47,17 +55,45 @@ interface CdDao {
     suspend fun getAllWithTracks(): List<CdWithTracks>
 
     /**
-     * Streams lightweight [CdSummary] rows with a SQL-computed track count so list screens avoid
-     * hydrating full track and photo collections for every album.
+     * Streams lightweight [CdSummary] rows with a grouped SQL `LEFT JOIN` track count so list
+     * screens avoid hydrating full track/photo relations and SQLite aggregates track counts in a
+     * single pass over `index_tracks_cdId` instead of a correlated subquery per CD.
      */
     @Query(
         """
-        SELECT cds.*, (SELECT COUNT(*) FROM tracks WHERE tracks.cdId = cds.id) AS trackCount
+        SELECT cds.*, COALESCE(t.cnt, 0) AS trackCount
         FROM cds
+        LEFT JOIN (SELECT cdId, COUNT(*) AS cnt FROM tracks GROUP BY cdId) t ON t.cdId = cds.id
         ORDER BY addedAtEpochMs DESC
         """
     )
     fun observeAllSummaries(): Flow<List<CdSummary>>
+
+    /** Computes home-screen widget summary KPIs in SQL without loading every [CdEntity] into RAM. */
+    @Query(
+        """
+        SELECT
+            COUNT(*) AS ownedCount,
+            COALESCE(SUM(CASE WHEN discCount > 1 THEN discCount ELSE 1 END), 0) AS totalDiscs,
+            SUM(estimatedValue) AS totalEstimatedValue,
+            SUM(purchasePrice) AS totalPurchasePrice
+        FROM cds
+        WHERE isWishlist = 0
+        """
+    )
+    suspend fun getWidgetStats(): WidgetStatsRow
+
+    /** Loads a single owned CD by primary key for home-screen widget display. */
+    @Query("SELECT * FROM cds WHERE id = :id AND isWishlist = 0 LIMIT 1")
+    suspend fun getOwnedCdById(id: Long): CdEntity?
+
+    /** Picks a random owned CD directly in SQL, excluding [excludeId] when another copy exists. */
+    @Query("SELECT * FROM cds WHERE isWishlist = 0 AND id != :excludeId ORDER BY RANDOM() LIMIT 1")
+    suspend fun getRandomOwnedCdExcluding(excludeId: Long): CdEntity?
+
+    /** Picks any single random owned CD directly in SQL (fallback when only one owned CD exists). */
+    @Query("SELECT * FROM cds WHERE isWishlist = 0 ORDER BY RANDOM() LIMIT 1")
+    suspend fun getAnyRandomOwnedCd(): CdEntity?
 
     @Query("SELECT * FROM cds ORDER BY addedAtEpochMs DESC")
     fun observeAllCdsOnly(): Flow<List<CdEntity>>

@@ -163,16 +163,23 @@ fun AlbumCoverImage(
  * - Double-tapping toggles between `1x` (resetting pan) and `2.5x`.
  * - Single-tapping dismisses the dialog only when unzoomed (`scale <= 1.05f`) to avoid
  *   accidental closes while inspecting zoomed details.
+ *
+ * @param fallbackModel Optional secondary image model (e.g., an HTTPS URL) tried automatically
+ * by Coil on IO if [imageModel] (e.g., a local cover file) fails to load, avoiding synchronous
+ * `File.exists()` checks on the Main thread.
  */
 @Composable
 fun FullScreenImageDialog(
     imageModel: Any,
     caption: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    fallbackModel: Any? = null
 ) {
-    // Reset zoom/pan whenever a different image model is opened.
-    var scale by remember(imageModel) { mutableFloatStateOf(1f) }
-    var offset by remember(imageModel) { mutableStateOf(Offset.Zero) }
+    // Reset zoom/pan and fallback state whenever a different image model is opened.
+    var scale by remember(imageModel, fallbackModel) { mutableFloatStateOf(1f) }
+    var offset by remember(imageModel, fallbackModel) { mutableStateOf(Offset.Zero) }
+    var primaryLoadFailed by remember(imageModel, fallbackModel) { mutableStateOf(false) }
+    val activeModel = if (primaryLoadFailed && fallbackModel != null) fallbackModel else imageModel
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
         scale = nextScale
@@ -209,9 +216,14 @@ fun FullScreenImageDialog(
                 .transformable(state = transformState)
         ) {
             AsyncImage(
-                model = imageModel,
+                model = activeModel,
                 contentDescription = caption.ifBlank { "CD photo" },
                 contentScale = ContentScale.Fit,
+                onError = {
+                    if (!primaryLoadFailed && fallbackModel != null) {
+                        primaryLoadFailed = true
+                    }
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(16.dp)

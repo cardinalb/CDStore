@@ -8,6 +8,7 @@ import com.cdstore.app.data.backup.GoogleDriveSyncClient
 import com.cdstore.app.data.backup.RestoreMode
 import com.cdstore.app.data.backup.ZipBackupManager
 import com.cdstore.app.data.local.AppCurrency
+import com.cdstore.app.data.local.CdCondition
 import com.cdstore.app.data.local.CdDao
 import com.cdstore.app.data.local.CdEntity
 import com.cdstore.app.data.local.CdPhotoEntity
@@ -21,13 +22,17 @@ import com.cdstore.app.data.media.MediaCategory
 import com.cdstore.app.data.remote.DiscogsClient
 import com.cdstore.app.data.remote.MusicBrainzClient
 import com.cdstore.app.data.repository.CdRepository
+import com.cdstore.app.data.repository.MediaStoreGateway
 import com.cdstore.app.data.repository.PreferencesGateway
 import com.cdstore.app.ui.collection.CollectionFilterEngine
 import com.cdstore.app.ui.collection.CollectionFilterState
 import com.cdstore.app.ui.collection.CollectionViewModel
 import com.cdstore.app.ui.collection.GroupMode
 import com.cdstore.app.ui.collection.SortOption
+import com.cdstore.app.ui.health.LibraryHealthEngine
 import com.cdstore.app.ui.scanner.computeSpineSensorCropRect
+import com.cdstore.app.ui.stats.CollectionStats
+import com.cdstore.app.ui.stats.CollectionStatsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -40,10 +45,15 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -51,6 +61,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -321,6 +334,353 @@ class PerformanceOptimizationsTest {
         assertTrue(portrait.width in 508..516)
         assertTrue(portrait.top in 32..40)
         assertTrue(portrait.height in 644..652)
+    }
+
+    @Test
+    fun `LibraryHealthEngine single-pass normalizeForDup groups punctuation and spacing variants`() {
+        val summaries = listOf(
+            CdSummary(CdEntity(id = 1, title = "OK Computer (Remastered)!", artist = "Radiohead"), trackCount = 12),
+            CdSummary(CdEntity(id = 2, title = "  ok   computer remastered ", artist = "RADIOHEAD"), trackCount = 12),
+            CdSummary(CdEntity(id = 3, title = "Kid A", artist = "Radiohead"), trackCount = 10),
+            CdSummary(CdEntity(id = 4, title = "21st Century Breakdown", artist = "Green Day"), trackCount = 18),
+            CdSummary(CdEntity(id = 5, title = "21st-Century   Breakdown!!", artist = "green  day"), trackCount = 18)
+        )
+
+        val report = LibraryHealthEngine.analyze(summaries)
+        assertEquals(2, report.duplicateGroups.size)
+        val groupedIds = report.duplicateGroups.map { group -> group.copies.map { it.cd.id }.toSet() }.toSet()
+        assertEquals(setOf(setOf(1L, 2L), setOf(4L, 5L)), groupedIds)
+    }
+
+    @Test
+    fun `CollectionBackupManager CSV export and pre-indexed parse round-trip special fields and Discogs aliases`() {
+        val original = CdWithTracks(
+            cd = CdEntity(
+                id = 1L,
+                title = "Wish You Were Here, \"Deluxe\"",
+                artist = "Pink Floyd",
+                barcode = "5099902943527",
+                releaseYear = 1975,
+                releaseDate = "1975-09-12",
+                label = "Harvest",
+                catalogNumber = "SHVL 814",
+                country = "UK",
+                genre = "Progressive Rock",
+                format = "CD",
+                discCount = 2,
+                condition = CdCondition.NEAR_MINT,
+                sleeveCondition = CdCondition.VERY_GOOD_PLUS,
+                rating = 5,
+                location = "Shelf A",
+                purchasePrice = 14.5,
+                estimatedValue = 28.0,
+                purchaseDate = "2024-03-10",
+                purchaseStore = "Rough Trade",
+                tags = "First Press, Remaster",
+                isWishlist = false,
+                playCount = 7,
+                loanedTo = "Alex",
+                loanedDate = "2025-01-02",
+                isRipped = true,
+                ripFormat = "FLAC",
+                rippedDate = "2024-03-11",
+                packagingType = "Digipak",
+                matrixRunout = "SHVL-814-A1",
+                ifpiCode = "IFPI L041",
+                notes = "=SUM(A1:A2), great pressing"
+            ),
+            tracks = listOf(TrackEntity(cdId = 1L, trackNumber = 1, title = "Shine On You Crazy Diamond"))
+        )
+
+        val csv = CollectionBackupManager.exportToCsv(listOf(original))
+        // Verify formula-injection guard prefixes '=' with a single quote in exported CSV.
+        assertTrue("Formula-like notes cell should be neutralized", csv.contains("'=SUM(A1:A2), great pressing"))
+
+        val parsed = CollectionBackupManager.parseCsv(csv)
+        assertEquals(0, parsed.failedRows)
+        assertEquals(1, parsed.items.size)
+        val restored = parsed.items.first().cd
+        assertEquals(original.cd.title, restored.title)
+        assertEquals(original.cd.artist, restored.artist)
+        assertEquals(original.cd.barcode, restored.barcode)
+        assertEquals(original.cd.condition, restored.condition)
+        assertEquals(original.cd.sleeveCondition, restored.sleeveCondition)
+        assertEquals(original.cd.rating, restored.rating)
+        assertEquals(original.cd.purchasePrice, restored.purchasePrice)
+        assertEquals(original.cd.estimatedValue, restored.estimatedValue)
+        assertEquals(original.cd.isRipped, restored.isRipped)
+        assertEquals(original.cd.ripFormat, restored.ripFormat)
+        assertEquals(original.cd.loanedTo, restored.loanedTo)
+        assertEquals(original.cd.packagingType, restored.packagingType)
+
+        // Discogs-style CSV with alias headers, "Uncategorized" folder, and "none" catalog number
+        val discogsCsv = """
+            Catalog#,Artist,Title,Label,Format,Rating,Released,release_id,CollectionFolder,Date Added,Collection Media Condition,Collection Sleeve Condition,Barcode,Ripped
+            none,"Aphex Twin","Selected Ambient Works 85-92",Apollo,CD,5,1992,424242,Uncategorized,2024-06-01T12:00:00Z,NM,VG+,5021603018228,1
+        """.trimIndent()
+        val discogsParsed = CollectionBackupManager.parseCsv(discogsCsv)
+        assertEquals(0, discogsParsed.failedRows)
+        assertEquals(1, discogsParsed.items.size)
+        val discogsCd = discogsParsed.items.first().cd
+        assertEquals("Selected Ambient Works 85-92", discogsCd.title)
+        assertEquals("Aphex Twin", discogsCd.artist)
+        assertNull("Placeholder 'none' catalog number should normalize to null", discogsCd.catalogNumber)
+        assertEquals(424242L, discogsCd.discogsReleaseId)
+        assertEquals("", discogsCd.location)
+        assertEquals("5021603018228", discogsCd.barcode)
+        assertEquals(1992, discogsCd.releaseYear)
+        assertEquals(java.time.Instant.parse("2024-06-01T12:00:00Z").toEpochMilli(), discogsCd.addedAtEpochMs)
+        assertEquals(CdCondition.NEAR_MINT, discogsCd.condition)
+        assertEquals(CdCondition.VERY_GOOD_PLUS, discogsCd.sleeveCondition)
+        assertTrue(discogsCd.isRipped)
+    }
+
+    @Test
+    fun `CdDao widget queries aggregate owned stats and exclude wishlist or excluded IDs`() = runTest {
+        val dao = FakeCdDao()
+        val owned1 = dao.insertCd(
+            CdEntity(
+                title = "Blue Train",
+                artist = "John Coltrane",
+                discCount = 1,
+                purchasePrice = 12.0,
+                estimatedValue = 25.0,
+                loanedTo = "Sam"
+            )
+        )
+        val owned2 = dao.insertCd(
+            CdEntity(
+                title = "Kind of Blue",
+                artist = "Miles Davis",
+                discCount = 2,
+                purchasePrice = 18.0,
+                estimatedValue = 30.0
+            )
+        )
+        val wishlistId = dao.insertCd(
+            CdEntity(
+                title = "A Love Supreme",
+                artist = "John Coltrane",
+                discCount = 1,
+                purchasePrice = 99.0,
+                estimatedValue = 199.0,
+                isWishlist = true
+            )
+        )
+
+        val stats = dao.getWidgetStats()
+        assertEquals(2, stats.ownedCount)
+        assertEquals(3, stats.totalDiscs)
+        assertEquals(30.0, stats.totalPurchasePrice!!, 0.001)
+        assertEquals(55.0, stats.totalEstimatedValue!!, 0.001)
+
+        assertEquals(owned1, dao.getOwnedCdById(owned1)?.id)
+        assertNull("Wishlist CD must not be returned by getOwnedCdById", dao.getOwnedCdById(wishlistId))
+
+        repeat(10) {
+            val picked = dao.getRandomOwnedCdExcluding(owned1)
+            assertEquals("Should only pick the non-excluded owned CD", owned2, picked?.id)
+        }
+        val anyPicked = dao.getAnyRandomOwnedCd()
+        assertNotNull(anyPicked)
+        assertFalse(anyPicked!!.isWishlist)
+    }
+
+    @Test
+    fun `fetchAndAttachExtraArtwork downloads concurrently and preserves deterministic caption numbering`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val mbid = "11111111-2222-3333-4444-555555555555"
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "images": [
+                        {"front": false, "back": true, "types": ["Back"], "image": "https://coverartarchive.org/1.jpg"},
+                        {"front": false, "back": false, "types": ["Booklet"], "image": "https://coverartarchive.org/2.jpg"},
+                        {"front": false, "back": false, "types": ["Booklet"], "image": "https://coverartarchive.org/3.jpg"},
+                        {"front": false, "back": false, "types": ["Medium"], "image": "https://coverartarchive.org/4.jpg"}
+                      ]
+                    }
+                    """.trimIndent()
+                )
+            )
+
+            val inFlight = AtomicInteger(0)
+            val maxInFlight = AtomicInteger(0)
+            val baseMedia = FakeMediaStoreGateway(tempFolder.newFolder("extra_art_media"))
+            val concurrentMedia = object : MediaStoreGateway by baseMedia {
+                override suspend fun downloadImageAsPhoto(imageUrl: String): String? {
+                    val active = inFlight.incrementAndGet()
+                    maxInFlight.accumulateAndGet(active) { prev, cur -> maxOf(prev, cur) }
+                    try {
+                        // Reverse delays so later artworks finish before earlier ones; captions must still stay ordered.
+                        val sleepMs = when {
+                            imageUrl.endsWith("/1.jpg") -> 80L
+                            imageUrl.endsWith("/2.jpg") -> 60L
+                            imageUrl.endsWith("/3.jpg") -> 30L
+                            else -> 10L
+                        }
+                        delay(sleepMs)
+                        return "photo_${imageUrl.substringAfterLast('/')}"
+                    } finally {
+                        inFlight.decrementAndGet()
+                    }
+                }
+            }
+
+            val dao = FakeCdDao()
+            val cdId = dao.insertCd(CdEntity(title = "Homework", artist = "Daft Punk", musicBrainzReleaseId = mbid))
+            val http = OkHttpClient()
+            val repo = CdRepository(
+                cdDao = dao,
+                musicBrainzClient = MusicBrainzClient(
+                    httpClient = http,
+                    coverArtBaseUrl = server.url("/").toString(),
+                    minRequestIntervalMs = 0L
+                ),
+                discogsClient = DiscogsClient(httpClient = http),
+                appPreferences = object : PreferencesGateway {
+                    override fun getDiscogsToken(): String = ""
+                    override fun currentCurrency(): AppCurrency = AppCurrency.GBP
+                },
+                mediaStore = concurrentMedia,
+                driveSyncClient = GoogleDriveSyncClient(httpClient = http)
+            )
+
+            val result = repo.fetchAndAttachExtraArtwork(cdId, mbid)
+            assertTrue("Expected success: ${result.exceptionOrNull()}", result.isSuccess)
+            assertEquals(4, result.getOrThrow())
+            assertTrue("Expected concurrent downloads (maxInFlight=${maxInFlight.get()})", maxInFlight.get() >= 2)
+
+            // MusicBrainzClient sorts extra artwork by type priority (Back -> Medium -> Booklet),
+            // and fetchAndAttachExtraArtwork preserves that order for deterministic caption suffixes
+            // even though photo_3.jpg finished downloading faster than photo_2.jpg.
+            val savedPhotos = dao.getPhotosForCd(cdId)
+            assertEquals(
+                listOf(
+                    "photo_1.jpg" to "Back Cover",
+                    "photo_4.jpg" to "Disc Art",
+                    "photo_2.jpg" to "Booklet",
+                    "photo_3.jpg" to "Booklet 2"
+                ),
+                savedPhotos.map { it.fileName to it.caption }
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `GoogleDriveSyncClient uploadBackup streams files through bounded worker pool`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val media = FileMediaStorage(tempFolder.newFolder("drive_pool_media"))
+            val expectedPayloads = mutableMapOf<String, ByteArray>()
+            val items = (1..8).map { idx ->
+                val fileName = "cover_pool_$idx.jpg"
+                val bytes = ByteArray(1024) { ((idx * 31 + it) % 251).toByte() }
+                media.writeBytes(MediaCategory.COVER, fileName, bytes)
+                expectedPayloads[fileName] = bytes
+                CdWithTracks(
+                    cd = CdEntity(
+                        id = idx.toLong(),
+                        title = "Album $idx",
+                        artist = "Artist $idx",
+                        localCoverFileName = fileName
+                    ),
+                    tracks = emptyList()
+                )
+            }
+
+            val inFlightUploads = AtomicInteger(0)
+            val maxInFlightUploads = AtomicInteger(0)
+            val uploadedMultipartBodies = Collections.synchronizedList(mutableListOf<ByteArray>())
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    val q = request.requestUrl?.queryParameter("q").orEmpty()
+                    return when {
+                        request.method == "GET" && q.contains("name = 'CDStore Backup'") ->
+                            MockResponse().setBody("""{"files":[{"id":"f_root","name":"CDStore Backup"}]}""")
+                        request.method == "GET" && q.contains("name = 'images'") ->
+                            MockResponse().setBody("""{"files":[{"id":"f_imgs","name":"images"}]}""")
+                        request.method == "GET" && q.contains("name = 'covers'") ->
+                            MockResponse().setBody("""{"files":[{"id":"f_cov","name":"covers"}]}""")
+                        request.method == "GET" && q.contains("name = 'photos'") ->
+                            MockResponse().setBody("""{"files":[{"id":"f_pho","name":"photos"}]}""")
+                        request.method == "GET" ->
+                            MockResponse().setBody("""{"files":[]}""")
+                        path.startsWith("/upload/drive/v3/files") -> {
+                            val active = inFlightUploads.incrementAndGet()
+                            maxInFlightUploads.accumulateAndGet(active) { prev, cur -> maxOf(prev, cur) }
+                            try {
+                                Thread.sleep(25L)
+                                uploadedMultipartBodies.add(request.body.readByteArray())
+                            } finally {
+                                inFlightUploads.decrementAndGet()
+                            }
+                            MockResponse().setBody("""{"id":"up_id","name":"file"}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+
+            val client = GoogleDriveSyncClient(
+                httpClient = OkHttpClient(),
+                apiBaseUrl = server.url("/drive/v3/").toString(),
+                uploadBaseUrl = server.url("/upload/drive/v3/").toString()
+            )
+
+            val summary = client.uploadBackup("pool-token", items, media)
+            assertEquals(8, summary.cdCount)
+            assertEquals(8, summary.uploadedImagesCount)
+            assertEquals(0, summary.skippedExistingImagesCount)
+            assertTrue(
+                "Upload concurrency must be bounded to <= 4 workers, observed ${maxInFlightUploads.get()}",
+                maxInFlightUploads.get() in 1..4
+            )
+            // 8 covers + 1 backup JSON + 1 CSV = 10 multipart uploads
+            assertEquals(10, uploadedMultipartBodies.size)
+            for ((fileName, payload) in expectedPayloads) {
+                val matched = uploadedMultipartBodies.any { body ->
+                    body.toString(Charsets.ISO_8859_1).contains(fileName) &&
+                        body.toString(Charsets.ISO_8859_1).contains(payload.toString(Charsets.ISO_8859_1))
+                }
+                assertTrue("Expected streamed file payload for $fileName in Drive upload", matched)
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `CollectionStatsEngine enrichWithPlayHistory formats 6-month window with hoisted formatter`() {
+        val zone = ZoneOffset.UTC
+        val nowMs = LocalDate.of(2026, 6, 15).atStartOfDay(zone).toInstant().toEpochMilli()
+        val history = listOf(
+            PlayHistoryEntity(id = 1, cdId = 1, playedAtEpochMs = LocalDate.of(2026, 6, 15).atStartOfDay(zone).toInstant().toEpochMilli()),
+            PlayHistoryEntity(id = 2, cdId = 1, playedAtEpochMs = LocalDate.of(2026, 6, 14).atStartOfDay(zone).toInstant().toEpochMilli()),
+            PlayHistoryEntity(id = 3, cdId = 1, playedAtEpochMs = LocalDate.of(2026, 1, 10).atStartOfDay(zone).toInstant().toEpochMilli())
+        )
+
+        val enriched = CollectionStatsEngine.enrichWithPlayHistory(
+            stats = CollectionStats(ownedCount = 1),
+            history = history,
+            nowMs = nowMs,
+            zoneId = zone
+        )
+        assertEquals(2, enriched.playsThisMonth)
+        assertEquals(2, enriched.listeningStreakDays)
+        assertEquals(
+            listOf("Jan 26", "Feb 26", "Mar 26", "Apr 26", "May 26", "Jun 26"),
+            enriched.monthlyPlays.map { it.label }
+        )
+        assertEquals(listOf(1, 0, 0, 0, 0, 2), enriched.monthlyPlays.map { it.count })
     }
 
     private fun createTestRepo(dao: CdDao): CdRepository {
