@@ -1,0 +1,29 @@
+# Local configuration & signing secrets
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+.kotlin/
+
+# IDE & editor files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
+*~

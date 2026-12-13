@@ -1,0 +1,43 @@
+CDStore
+Copyright 2026 Paul Shaw
+
+This product includes software developed by Paul Shaw (https://github.com/cardinalb/CDStore),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Software & Component Notices
+================================================================================
+
+1. Open-Source Libraries
+CDStore builds upon open-source libraries including AndroidX / Jetpack Compose,
+Kotlin, Kotlinx Coroutines & Serialization, Coil, and OkHttp/Okio (Apache
+License 2.0), as well as:
+
+- CameraX (`androidx.camera:camera-core`), which includes portions of `libyuv`
+  licensed under the 3-Clause BSD License.
+- OkHttp (`com.squareup.okhttp3:okhttp`), which includes `publicsuffixes.gz`
+  compiled from the Mozilla Public Suffix List
+  (https://publicsuffix.org/list/public_suffix_list.dat), subject to the
+  Mozilla Public License, v. 2.0 (https://mozilla.org/MPL/2.0/).
+
+Full third-party license texts and notices are generated at build time and
+included in compiled APKs under About -> Open Source Licenses & Notices.
+
+2. Proprietary Google SDK Components (Binary Distributions Only)
+While CDStore's own source code is licensed under the Apache License 2.0,
+compiled APKs also link against and bundle proprietary Google libraries that
+remain subject to Google's respective terms and are NOT licensed under Apache 2.0:
+
+- Google ML Kit (`com.google.mlkit:barcode-scanning`,
+  `com.google.mlkit:text-recognition` and their bundled native libraries):
+  ML Kit Terms of Service (https://developers.google.com/ml-kit/terms)
+- Google Play Services Auth (`com.google.android.gms:play-services-auth`):
+  Android Software Development Kit License
+  (https://developer.android.com/studio/terms.html)
+
+3. External Catalog APIs & Data
+CDStore does not bundle third-party music catalogs. At runtime, users may query:
+- MusicBrainz (https://musicbrainz.org) — core data CC0, supplementary data CC BY-NC-SA 3.0
+- Cover Art Archive (https://coverartarchive.org) — artwork subject to respective release licenses
+- Discogs (https://www.discogs.com) — optional, user-supplied Personal Access Token;
+  data provided by Discogs is subject to the Discogs API Terms of Use

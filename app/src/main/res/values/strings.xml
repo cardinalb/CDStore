@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">CDStore</string>
+    <string name="shortcut_scan_short">Scan CD</string>
+    <string name="shortcut_scan_long">Scan CD Barcode</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search MusicBrainz Catalog</string>
+    <string name="shortcut_random_short">Random CD</string>
+    <string name="shortcut_random_long">Pick a Random CD to Play</string>
+    <string name="widget_description">Collection stats, Spin of the Day, and barcode scanner shortcut</string>
+    <string name="title_collection">CDStore</string>
+    <string name="title_stats">Collection Stats</string>
+    <string name="title_health">Library Health &amp; Audit</string>
+    <string name="title_backup">Backup &amp; Import</string>
+    <string name="title_settings">Settings</string>
+    <string name="title_about">About CDStore</string>
+    <string name="title_licenses">Licenses &amp; Notices</string>
+    <string name="cd_navigate_back">Back</string>
+    <string name="cd_search_collection">Search collection</string>
+    <string name="cd_random_pick">Pick a random CD</string>
+    <string name="cd_collection_stats">Collection stats</string>
+    <string name="cd_sort_filter">Sort and filter</string>
+    <string name="cd_backup_import">Backup and import</string>
+    <string name="action_undo">Undo</string>
+</resources>

@@ -1,0 +1,270 @@
+// Copyright 2026 Paul Shaw
+// SPDX-License-Identifier: Apache-2.0
+
+package com.cdstore.app.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.view.View
+import android.widget.RemoteViews
+import com.cdstore.app.CdStoreApplication
+import com.cdstore.app.MainActivity
+import com.cdstore.app.R
+import com.cdstore.app.data.media.MediaCategory
+import com.cdstore.app.ui.stats.CollectionStatsEngine
+import com.cdstore.app.ui.stats.RandomPickMode
+import com.cdstore.app.util.PriceUtils
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class CdStoreWidgetProvider : AppWidgetProvider() {
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                updateWidgets(
+                    context = context.applicationContext,
+                    manager = appWidgetManager,
+                    appWidgetIds = appWidgetIds,
+                    forceNewPick = false
+                )
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        val appCtx = context.applicationContext
+        val manager = AppWidgetManager.getInstance(appCtx)
+        val ids = manager.getAppWidgetIds(ComponentName(appCtx, CdStoreWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+
+        when (intent.action) {
+            ACTION_SPIN_WIDGET -> {
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        updateWidgets(appCtx, manager, ids, forceNewPick = true)
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+            ACTION_LOG_PLAY -> {
+                val cdId = intent.getLongExtra(EXTRA_CD_ID, -1L)
+                if (cdId <= 0L) return
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val app = appCtx as? CdStoreApplication
+                        app?.repository?.recordPlay(cdId)
+                        updateWidgets(appCtx, manager, ids, forceNewPick = false, preferredCdId = cdId)
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun updateWidgets(
+        context: Context,
+        manager: AppWidgetManager,
+        appWidgetIds: IntArray,
+        forceNewPick: Boolean,
+        preferredCdId: Long? = null
+    ) {
+        val app = context.applicationContext as? CdStoreApplication ?: return
+        val allCds = app.database.cdDao().getAllCdsOnly()
+        val owned = allCds.filter { !it.isWishlist }
+        val totalDiscs = owned.sumOf { it.discCount.coerceAtLeast(1) }
+        val totalValue = owned.mapNotNull { it.estimatedValue }.takeIf { it.isNotEmpty() }?.sum()
+            ?: owned.mapNotNull { it.purchasePrice }.takeIf { it.isNotEmpty() }?.sum()
+        val currency = app.appPreferences.appearanceSettings.value.currency
+
+        val summaryText = buildString {
+            append("${owned.size} CDs • $totalDiscs discs")
+            if (totalValue != null) {
+                append(" • ${PriceUtils.formatCurrency(totalValue, currency)}")
+            }
+        }
+
+        val widgetPrefs = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+        val lastPickedId = widgetPrefs.getLong(KEY_LAST_PICKED_ID, -1L).takeIf { it > 0L }
+
+        val picked = when {
+            preferredCdId != null -> owned.firstOrNull { it.id == preferredCdId }
+            !forceNewPick && lastPickedId != null -> owned.firstOrNull { it.id == lastPickedId }
+            else -> null
+        } ?: CollectionStatsEngine.pickRandomCdEntity(
+            allCds = owned,
+            mode = RandomPickMode.ANY,
+            excludeCdId = if (forceNewPick) lastPickedId else null
+        )
+
+        if (picked != null) {
+            widgetPrefs.edit().putLong(KEY_LAST_PICKED_ID, picked.id).apply()
+        }
+
+        val coverBitmap = picked?.localCoverFileName?.let { fileName ->
+            decodeRoundedWidgetThumb(app.mediaStore.resolveFile(MediaCategory.COVER, fileName).absolutePath)
+        }
+
+        val scanIntent = Intent(context, MainActivity::class.java).apply {
+            action = MainActivity.ACTION_SCAN
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val scanPending = PendingIntent.getActivity(
+            context,
+            1001,
+            scanIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val spinIntent = Intent(context, CdStoreWidgetProvider::class.java).apply {
+            action = ACTION_SPIN_WIDGET
+        }
+        val spinPending = PendingIntent.getBroadcast(
+            context,
+            1002,
+            spinIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            if (picked != null) {
+                action = MainActivity.ACTION_OPEN_CD
+                putExtra(MainActivity.EXTRA_CD_ID, picked.id)
+            }
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            context,
+            1003,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val playedPending = if (picked != null) {
+            val playedIntent = Intent(context, CdStoreWidgetProvider::class.java).apply {
+                action = ACTION_LOG_PLAY
+                putExtra(EXTRA_CD_ID, picked.id)
+            }
+            PendingIntent.getBroadcast(
+                context,
+                1004,
+                playedIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            openPending
+        }
+
+        for (widgetId in appWidgetIds) {
+            val views = RemoteViews(context.packageName, R.layout.widget_cdstore)
+            views.setTextViewText(R.id.widget_summary, summaryText)
+            if (picked != null) {
+                views.setTextViewText(R.id.widget_cd_title, picked.title)
+                views.setTextViewText(R.id.widget_cd_artist, picked.artist)
+                val metaParts = buildList {
+                    if (picked.location.isNotBlank()) add("Shelf: ${picked.location}")
+                    if (picked.playCount > 0) add("${picked.playCount} play${if (picked.playCount == 1) "" else "s"}")
+                }
+                if (metaParts.isNotEmpty()) {
+                    views.setTextViewText(R.id.widget_cd_meta, metaParts.joinToString(" • "))
+                    views.setViewVisibility(R.id.widget_cd_meta, View.VISIBLE)
+                } else {
+                    views.setViewVisibility(R.id.widget_cd_meta, View.GONE)
+                }
+                views.setViewVisibility(R.id.widget_btn_played, View.VISIBLE)
+            } else {
+                views.setTextViewText(R.id.widget_cd_title, "No CDs yet")
+                views.setTextViewText(R.id.widget_cd_artist, "Tap Scan to add your first CD")
+                views.setViewVisibility(R.id.widget_cd_meta, View.GONE)
+                views.setViewVisibility(R.id.widget_btn_played, View.GONE)
+            }
+            if (coverBitmap != null) {
+                views.setImageViewBitmap(R.id.widget_cover, coverBitmap)
+            } else {
+                views.setImageViewResource(R.id.widget_cover, R.drawable.ic_cdstore_logo)
+            }
+
+            views.setOnClickPendingIntent(R.id.widget_root, openPending)
+            views.setOnClickPendingIntent(R.id.widget_btn_scan, scanPending)
+            views.setOnClickPendingIntent(R.id.widget_btn_played, playedPending)
+            views.setOnClickPendingIntent(R.id.widget_btn_spin, spinPending)
+            manager.updateAppWidget(widgetId, views)
+        }
+        coverBitmap?.recycle()
+    }
+
+    private fun decodeRoundedWidgetThumb(path: String): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 220 || bounds.outHeight / sample > 220) {
+                sample *= 2
+            }
+            val raw = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+                ?: return null
+            val size = minOf(raw.width, raw.height).coerceAtLeast(1)
+            val rounded = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(rounded)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
+            val radius = size * 0.16f
+            canvas.drawRoundRect(rect, radius, radius, paint)
+            paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            val srcLeft = (raw.width - size) / 2
+            val srcTop = (raw.height - size) / 2
+            val srcRect = android.graphics.Rect(srcLeft, srcTop, srcLeft + size, srcTop + size)
+            val dstRect = android.graphics.Rect(0, 0, size, size)
+            canvas.drawBitmap(raw, srcRect, dstRect, paint)
+            raw.recycle()
+            rounded
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        const val ACTION_SPIN_WIDGET = "com.cdstore.app.ACTION_SPIN_WIDGET"
+        const val ACTION_LOG_PLAY = "com.cdstore.app.ACTION_WIDGET_LOG_PLAY"
+        private const val EXTRA_CD_ID = "extra_widget_cd_id"
+        private const val WIDGET_PREFS = "cdstore_widget_state"
+        private const val KEY_LAST_PICKED_ID = "last_picked_cd_id"
+
+        fun requestUpdate(context: Context) {
+            val appCtx = context.applicationContext
+            val manager = AppWidgetManager.getInstance(appCtx)
+            val ids = manager.getAppWidgetIds(ComponentName(appCtx, CdStoreWidgetProvider::class.java))
+            if (ids.isEmpty()) return
+            val intent = Intent(appCtx, CdStoreWidgetProvider::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            appCtx.sendBroadcast(intent)
+        }
+    }
+}
